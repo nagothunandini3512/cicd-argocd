@@ -1,0 +1,15 @@
+{
+  "tests/test_ai_copilot.py::test_01_health_healthy_and_unhealthy": true,
+  "tests/test_ai_copilot.py::test_02_03_04_streaming_chat_followup_and_cancel": true,
+  "tests/test_ai_copilot.py::test_05_file_upload_validation_and_secret_masking": true,
+  "tests/test_ai_copilot.py::test_06_07_github_explain_code_patch_and_pr_safety": true,
+  "tests/test_ai_copilot.py::test_08_09_10_11_12_13_25_domain_analyzers_and_historical_pinning": true,
+  "tests/test_ai_copilot.py::test_12_13_14_15_23_pipeline_generation_repair_and_fallback": true,
+  "tests/test_ai_copilot.py::test_18_19_20_multi_tenant_isolation_entitlements_and_vllm_outage": true,
+  "tests/test_ai_copilot.py::test_21_22_secret_masking_prompt_boundary_and_log_chunking": true,
+  "tests/test_sonarqube_build_reports.py::test_jenkinsfile_generator_clean_standard_sonarqube_syntax": true,
+  "tests/test_sonarqube_build_reports.py::test_build_specific_isolation_and_qg_fail_with_jenkins_success": true,
+  "tests/test_sonarqube_build_reports.py::test_superseded_historical_build_never_leaks_latest_issues": true,
+  "tests/test_sonarqube_build_reports.py::test_multibranch_isolation_and_tenant_isolation": true,
+  "tests/test_sonarqube_build_reports.py::test_multiple_scans_and_empty_error_ui_states": true
+}

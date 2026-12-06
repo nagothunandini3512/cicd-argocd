@@ -1,0 +1,23 @@
+[
+  "tests/test_ai_copilot.py::test_01_health_healthy_and_unhealthy",
+  "tests/test_ai_copilot.py::test_02_03_04_streaming_chat_followup_and_cancel",
+  "tests/test_ai_copilot.py::test_05_file_upload_validation_and_secret_masking",
+  "tests/test_ai_copilot.py::test_06_07_github_explain_code_patch_and_pr_safety",
+  "tests/test_ai_copilot.py::test_08_09_10_11_12_13_25_domain_analyzers_and_historical_pinning",
+  "tests/test_ai_copilot.py::test_12_13_14_15_23_pipeline_generation_repair_and_fallback",
+  "tests/test_ai_copilot.py::test_18_19_20_multi_tenant_isolation_entitlements_and_vllm_outage",
+  "tests/test_ai_copilot.py::test_21_22_secret_masking_prompt_boundary_and_log_chunking",
+  "tests/test_auth_and_subscription.py::test_bootstrap_validates_real_tools_and_scrubs_secrets",
+  "tests/test_auth_and_subscription.py::test_scenario_a_registration_and_workspace_guard",
+  "tests/test_auth_and_subscription.py::test_scenario_b_subscribe_duplicate_guard_and_missing_ansible_failure",
+  "tests/test_cd_enterprise.py::test_cd_enterprise_end_to_end_lifecycle",
+  "tests/test_cd_integrations.py::test_cd_sonarqube_trivy_harbor_manifest_commit_and_ci_webhook",
+  "tests/test_cd_security_rbac.py::test_cd_security_ssrf_redaction_kubeconfig_rbac_and_tenant_isolation",
+  "tests/test_gitops_argocd.py::test_scenario_g_tenant_isolated_argocd_gitops_workflow",
+  "tests/test_isolation_and_pipelines.py::test_scenario_c_d_e_f_isolation_pipeline_conflict_pr_and_webhook",
+  "tests/test_sonarqube_build_reports.py::test_build_specific_isolation_and_qg_fail_with_jenkins_success",
+  "tests/test_sonarqube_build_reports.py::test_jenkinsfile_generator_clean_standard_sonarqube_syntax",
+  "tests/test_sonarqube_build_reports.py::test_multibranch_isolation_and_tenant_isolation",
+  "tests/test_sonarqube_build_reports.py::test_multiple_scans_and_empty_error_ui_states",
+  "tests/test_sonarqube_build_reports.py::test_superseded_historical_build_never_leaks_latest_issues"
+]
