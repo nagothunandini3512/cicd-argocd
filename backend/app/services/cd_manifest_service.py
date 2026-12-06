@@ -146,6 +146,15 @@ def validate_manifest_spec(spec: Dict[str, Any]) -> List[str]:
             detail="CronJob workload requires a valid cronSchedule expression.",
         )
 
+    strat_cfg = spec.get("strategy")
+    if isinstance(strat_cfg, dict) and strat_cfg.get("type"):
+        strat_type = str(strat_cfg["type"]).strip()
+        if strat_type not in ("RollingUpdate", "Recreate"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported Deployment strategy '{strat_type}'. Use RollingUpdate or Recreate.",
+            )
+
     res = spec.get("resources") or {}
     if not res.get("memoryLimit") or not res.get("cpuLimit"):
         warnings.append("Missing CPU/memory limits; cluster LimitRange defaults will apply.")
@@ -402,6 +411,25 @@ def build_kubernetes_objects(spec: Dict[str, Any]) -> List[Dict[str, Any]]:
             }
         )
     else:
+        strat_cfg = spec.get("strategy") or {}
+        strat_type = (
+            str(strat_cfg.get("type") if isinstance(strat_cfg, dict) else strat_cfg or "RollingUpdate").strip()
+            or "RollingUpdate"
+        )
+        if strat_type == "Recreate":
+            deploy_strategy: Dict[str, Any] = {"type": "Recreate"}
+        else:
+            deploy_strategy = {"type": "RollingUpdate"}
+            ru_cfg = strat_cfg.get("rollingUpdate") if isinstance(strat_cfg, dict) else None
+            if isinstance(ru_cfg, dict):
+                ru_obj: Dict[str, Any] = {}
+                if ru_cfg.get("maxSurge") not in (None, ""):
+                    ru_obj["maxSurge"] = ru_cfg["maxSurge"]
+                if ru_cfg.get("maxUnavailable") not in (None, ""):
+                    ru_obj["maxUnavailable"] = ru_cfg["maxUnavailable"]
+                if ru_obj:
+                    deploy_strategy["rollingUpdate"] = ru_obj
+
         objects.append(
             {
                 "apiVersion": "apps/v1",
@@ -410,7 +438,7 @@ def build_kubernetes_objects(spec: Dict[str, Any]) -> List[Dict[str, Any]]:
                 "spec": {
                     "replicas": replicas,
                     "selector": {"matchLabels": {"app.kubernetes.io/name": name}},
-                    "strategy": {"type": "RollingUpdate"},
+                    "strategy": deploy_strategy,
                     "template": pod_template,
                 },
             }
@@ -481,7 +509,7 @@ def build_kubernetes_objects(spec: Dict[str, Any]) -> List[Dict[str, Any]]:
                 ],
             },
         }
-        if ing_cfg.get("tlsEnabled") and ing_cfg.get("tlsSecretName"):
+        if ing_cfg.get("tlsEnabled", True) and ing_cfg.get("tlsSecretName"):
             ing_obj["spec"]["tls"] = [
                 {"hosts": [str(ing_cfg["host"])], "secretName": str(ing_cfg["tlsSecretName"])}
             ]
@@ -562,6 +590,11 @@ def generate_manifest_bundle(
                 "port": int((spec.get("service") or {}).get("port") or spec.get("containerPort") or 8080),
             },
             "resources": _build_resources(spec.get("resources")),
+            **(
+                {"strategy": spec.get("strategy")}
+                if isinstance(spec.get("strategy"), dict) and spec.get("strategy")
+                else {}
+            ),
         }
         chart_yaml = yaml.safe_dump(
             {
@@ -669,3 +702,120 @@ def detect_multisource_conflicts(sources: List[Dict[str, Any]]) -> List[str]:
         seen_targets[target_key] = idx
 
     return errors
+
+
+def normalize_argo_sync_policy(sync_policy: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Convert either UI GitOpsSyncPolicyConfig ({mode, autoPrune, selfHeal, allowEmpty, syncOptions: {...}, retry: {...}})
+    or native Argo CD syncPolicy ({automated, syncOptions: [...], retry}) into an Argo CD Application spec.syncPolicy dict.
+    """
+    if not isinstance(sync_policy, dict) or not sync_policy:
+        return {}
+
+    # Already native Argo format
+    if "automated" in sync_policy or isinstance(sync_policy.get("syncOptions"), list):
+        return dict(sync_policy)
+
+    argo_sp: Dict[str, Any] = {}
+    mode = str(sync_policy.get("mode") or "Manual").strip()
+    if mode == "Automatic":
+        argo_sp["automated"] = {
+            "prune": bool(sync_policy.get("autoPrune", False)),
+            "selfHeal": bool(sync_policy.get("selfHeal", False)),
+            "allowEmpty": bool(sync_policy.get("allowEmpty", False)),
+        }
+
+    opts_obj = sync_policy.get("syncOptions")
+    if isinstance(opts_obj, dict):
+        sync_opts: List[str] = []
+        flag_map = (
+            ("createNamespace", "CreateNamespace=true"),
+            ("serverSideApply", "ServerSideApply=true"),
+            ("applyOutOfSyncOnly", "ApplyOutOfSyncOnly=true"),
+            ("pruneLast", "PruneLast=true"),
+            ("respectIgnoreDifferences", "RespectIgnoreDifferences=true"),
+            ("skipDryRunOnMissingResource", "SkipDryRunOnMissingResource=true"),
+            ("force", "Force=true"),
+            ("replace", "Replace=true"),
+        )
+        for key, label in flag_map:
+            if opts_obj.get(key):
+                sync_opts.append(label)
+        prop_policy = str(opts_obj.get("prunePropagationPolicy") or "").strip()
+        if prop_policy in ("foreground", "background", "orphan"):
+            sync_opts.append(f"PrunePropagationPolicy={prop_policy}")
+        if sync_opts:
+            argo_sp["syncOptions"] = sync_opts
+
+    retry_obj = sync_policy.get("retry")
+    if isinstance(retry_obj, dict) and retry_obj.get("enabled"):
+        argo_sp["retry"] = {
+            "limit": int(retry_obj.get("limit", 5)),
+            "backoff": {
+                "duration": str(retry_obj.get("backoffDuration") or "5s"),
+                "factor": int(retry_obj.get("backoffFactor") or 2),
+                "maxDuration": str(retry_obj.get("maxDuration") or "3m"),
+            },
+        }
+
+    return argo_sp
+
+
+def normalize_argo_source(src: Dict[str, Any], fallback_revision: str = "HEAD") -> Dict[str, Any]:
+    """
+    Convert frontend GitOpsApplicationSourceItem or raw Argo CD source dict into an Argo CD spec.source item.
+    """
+    if not isinstance(src, dict):
+        return {"repoURL": "", "targetRevision": fallback_revision, "path": "."}
+
+    kind = str(src.get("sourceKind") or "")
+    out: Dict[str, Any] = {
+        "repoURL": src.get("repoUrl") or src.get("repoURL") or "",
+        "targetRevision": src.get("targetRevision") or fallback_revision or "HEAD",
+    }
+    if src.get("ref"):
+        out["ref"] = src["ref"]
+
+    if src.get("chart") or kind in ("HelmRepo", "OciHelm"):
+        if src.get("chart"):
+            out["chart"] = src["chart"]
+        elif src.get("path"):
+            out["chart"] = src["path"]
+    else:
+        out["path"] = src.get("path") or "."
+
+    if src.get("helm"):
+        out["helm"] = src["helm"]
+    elif kind in ("HelmGit", "HelmRepo", "OciHelm") or src.get("valueFiles") or src.get("helmValuesYaml") or src.get("releaseName"):
+        helm_cfg: Dict[str, Any] = {}
+        if src.get("releaseName"):
+            helm_cfg["releaseName"] = src["releaseName"]
+        if src.get("valueFiles"):
+            helm_cfg["valueFiles"] = src["valueFiles"]
+        if src.get("helmValuesYaml"):
+            helm_cfg["values"] = src["helmValuesYaml"]
+        if src.get("ignoreMissingValueFiles"):
+            helm_cfg["ignoreMissingValueFiles"] = True
+        if helm_cfg:
+            out["helm"] = helm_cfg
+
+    if src.get("kustomize"):
+        out["kustomize"] = src["kustomize"]
+    elif kind == "Kustomize" or src.get("kustomizeNamePrefix") or src.get("kustomizeNameSuffix") or src.get("kustomizeImages"):
+        kust_cfg: Dict[str, Any] = {}
+        if src.get("kustomizeNamePrefix"):
+            kust_cfg["namePrefix"] = src["kustomizeNamePrefix"]
+        if src.get("kustomizeNameSuffix"):
+            kust_cfg["nameSuffix"] = src["kustomizeNameSuffix"]
+        if src.get("kustomizeImages"):
+            kust_cfg["images"] = src["kustomizeImages"]
+        if kust_cfg:
+            out["kustomize"] = kust_cfg
+
+    if src.get("directory"):
+        out["directory"] = src["directory"]
+    elif src.get("directoryRecurse"):
+        out["directory"] = {"recurse": True}
+
+    return out
+

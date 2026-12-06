@@ -1582,6 +1582,54 @@ export const GitOpsApplicationDetailsPage: React.FC = () => {
                   />
                   <span>Self Heal</span>
                 </label>
+                <label className="flex items-center gap-2 text-[#C8D0E0] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(app.syncPolicy.allowEmpty)}
+                    onChange={(e) =>
+                      void handleSaveConfig({
+                        syncPolicy: { ...app.syncPolicy, allowEmpty: e.target.checked },
+                      })
+                    }
+                  />
+                  <span>Allow Empty</span>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-2 border-t border-[#1D2333]">
+                {[
+                  { key: 'createNamespace', label: 'Create Namespace' },
+                  { key: 'pruneLast', label: 'Prune Last' },
+                  { key: 'serverSideApply', label: 'Server-Side Apply' },
+                  { key: 'applyOutOfSyncOnly', label: 'Apply OutOfSync Only' },
+                  { key: 'respectIgnoreDifferences', label: 'Respect Ignore Diff' },
+                  { key: 'skipDryRunOnMissingResource', label: 'Skip Dry Run Missing' },
+                  { key: 'force', label: 'Force' },
+                  { key: 'replace', label: 'Replace' },
+                ].map((opt) => (
+                  <label key={opt.key} className="flex items-center gap-2 text-[11px] text-[#C8D0E0] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(
+                        app.syncPolicy.syncOptions?.[
+                          opt.key as keyof typeof app.syncPolicy.syncOptions
+                        ]
+                      )}
+                      onChange={(e) =>
+                        void handleSaveConfig({
+                          syncPolicy: {
+                            ...app.syncPolicy,
+                            syncOptions: {
+                              ...app.syncPolicy.syncOptions,
+                              [opt.key]: e.target.checked,
+                            },
+                          },
+                        })
+                      }
+                    />
+                    <span>{opt.label}</span>
+                  </label>
+                ))}
               </div>
 
               <button

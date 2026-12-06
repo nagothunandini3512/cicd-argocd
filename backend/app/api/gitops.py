@@ -31,6 +31,7 @@ from app.schemas.gitops import (
 )
 from app.security import get_current_user, require_active_subscription, validate_external_url
 from app.services.argocd_service import add_audit_log, get_tenant_argocd_client
+from app.services.cd_manifest_service import normalize_argo_source, normalize_argo_sync_policy
 from app.services.credential_service import store_secret
 
 router = APIRouter(prefix="/api/gitops", tags=["GitOps / Argo CD"])
@@ -490,22 +491,24 @@ def create_application(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target cluster not found.")
 
     argo_client, instance_id = get_tenant_argocd_client(db, sub.id)
-    primary_source = req.sources[0] if req.sources else {}
+    argo_sync_policy = normalize_argo_sync_policy(req.syncPolicy)
+    argo_spec = {
+        "project": req.projectId or "default",
+        "destination": {
+            "server": cluster.api_endpoint,
+            "namespace": req.namespace,
+        },
+        "syncPolicy": argo_sync_policy,
+    }
+    if len(req.sources) > 1:
+        argo_spec["sources"] = [normalize_argo_source(s, req.targetRevision or "HEAD") for s in req.sources]
+    else:
+        primary_source = req.sources[0] if req.sources else {}
+        argo_spec["source"] = normalize_argo_source(primary_source, req.targetRevision or "HEAD")
+
     argo_app_payload = {
         "metadata": {"name": req.name, "namespace": "argocd"},
-        "spec": {
-            "project": req.projectId or "default",
-            "source": {
-                "repoURL": primary_source.get("repoUrl", ""),
-                "path": primary_source.get("path", "."),
-                "targetRevision": primary_source.get("targetRevision") or req.targetRevision or "HEAD",
-            },
-            "destination": {
-                "server": cluster.api_endpoint,
-                "namespace": req.namespace,
-            },
-            "syncPolicy": req.syncPolicy,
-        },
+        "spec": argo_spec,
     }
     argo_res = argo_client.create_or_update_application(argo_app_payload)
     argo_status = argo_res.get("status") or {}

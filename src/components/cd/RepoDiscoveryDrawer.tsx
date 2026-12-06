@@ -22,7 +22,7 @@ interface RepoDiscoveryDrawerProps {
     repoId: string;
     ref: string;
     path: string;
-    sourceKind: 'KubernetesYAML' | 'HelmGit' | 'Kustomize';
+    sourceKind: 'KubernetesYAML' | 'HelmGit' | 'Kustomize' | 'HelmRepo' | 'OciHelm';
   }) => void;
 }
 
@@ -292,14 +292,30 @@ export const RepoDiscoveryDrawer: React.FC<RepoDiscoveryDrawerProps> = ({
                     </div>
                     <div className="rounded-lg border border-[#232836] bg-[#141822] divide-y divide-[#232836]">
                       {discovery.charts.slice(0, 20).map((ch, idx) => (
-                        <div key={idx} className="px-4 py-2.5 flex items-center justify-between text-xs">
-                          <div>
+                        <div key={idx} className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs">
+                          <div className="min-w-0">
                             <span className="font-mono font-semibold text-white">{ch.name}</span>
                             <span className="ml-2 text-[#38C6F4] font-mono">v{ch.version}</span>
                             {ch.description && (
-                              <p className="text-[11px] text-[#8C96AA] mt-0.5">{ch.description}</p>
+                              <p className="text-[11px] text-[#8C96AA] mt-0.5 truncate">{ch.description}</p>
                             )}
                           </div>
+                          {onSelectPath && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onSelectPath({
+                                  repoId: repository.id,
+                                  ref: ch.version || 'latest',
+                                  path: ch.name,
+                                  sourceKind: repository.type === 'OCI' ? 'OciHelm' : 'HelmRepo',
+                                })
+                              }
+                              className="px-2.5 py-1 rounded bg-[#0278D5] hover:bg-[#008CEB] text-[11px] font-medium text-white shrink-0 cursor-pointer"
+                            >
+                              Use in App Wizard
+                            </button>
+                          )}
                         </div>
                       ))}
                     </div>

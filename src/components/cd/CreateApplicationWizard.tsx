@@ -168,6 +168,7 @@ export const CreateApplicationWizard: React.FC<CreateApplicationWizardProps> = (
     JSON.parse(JSON.stringify(DEFAULT_MANUAL_SYNC_POLICY))
   );
   const [showAdvancedSync, setShowAdvancedSync] = useState(false);
+  const [builderCommittedNote, setBuilderCommittedNote] = useState('');
 
   const [validationMessage, setValidationMessage] = useState<{
     ok: boolean;
@@ -188,6 +189,7 @@ export const CreateApplicationWizard: React.FC<CreateApplicationWizardProps> = (
     setValidationMessage(null);
     setRawYamlParseError('');
     setTemplateRenderedYaml('');
+    setBuilderCommittedNote('');
 
     const defaultSource: DeploymentSourceType =
       gitops.repositories.some((r) => r.type === 'Git')
@@ -1023,6 +1025,9 @@ export const CreateApplicationWizard: React.FC<CreateApplicationWizardProps> = (
                           setPathOrChart(res.basePath);
                           setSourceType(res.outputFormat === 'helm' ? 'HelmGit' : res.outputFormat === 'kustomize' ? 'Kustomize' : 'KubernetesYAML');
                           if (!appName) setAppName(res.appName);
+                          setBuilderCommittedNote(
+                            `Committed ${res.outputFormat.toUpperCase()} manifests to ${res.branch}:${res.basePath}${res.prUrl ? ` (PR opened)` : ''}. Proceed to Target & Sync.`
+                          );
                         }}
                       />
                     )}
@@ -1044,8 +1049,24 @@ export const CreateApplicationWizard: React.FC<CreateApplicationWizardProps> = (
                       setPathOrChart(res.basePath);
                       setSourceType(res.outputFormat === 'helm' ? 'HelmGit' : res.outputFormat === 'kustomize' ? 'Kustomize' : 'KubernetesYAML');
                       if (!appName) setAppName(res.appName);
+                      setBuilderCommittedNote(
+                        `Committed ${res.outputFormat.toUpperCase()} manifests to ${res.branch}:${res.basePath}${res.prUrl ? ` (PR opened)` : ''}. Proceed to Target & Sync.`
+                      );
                     }}
                   />
+                )}
+
+                {(entryMethod === 'template' || entryMethod === 'builder') && builderCommittedNote && (
+                  <div className="rounded-lg border border-emerald-500/40 bg-emerald-950/20 px-4 py-2.5 text-xs text-emerald-200 flex items-center justify-between gap-2">
+                    <span>{builderCommittedNote}</span>
+                    <button
+                      type="button"
+                      onClick={() => setStep(4)}
+                      className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer shrink-0"
+                    >
+                      Configure Target & Sync →
+                    </button>
+                  </div>
                 )}
 
                 {(entryMethod === 'repo' || entryMethod === 'yaml') && (
@@ -1750,47 +1771,134 @@ export const CreateApplicationWizard: React.FC<CreateApplicationWizardProps> = (
                   )}
 
                   <div>
-                    <button
-                      type="button"
-                      onClick={() => setShowAdvancedSync((v) => !v)}
-                      className="text-xs font-medium text-[#38C6F4] hover:underline cursor-pointer"
-                    >
-                      {showAdvancedSync ? 'Hide Advanced Sync Options' : 'Configure Advanced Sync Options'}
-                    </button>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowAdvancedSync((v) => !v)}
+                        className="text-xs font-medium text-[#38C6F4] hover:underline cursor-pointer"
+                      >
+                        {showAdvancedSync ? 'Hide Advanced Sync Options' : 'Configure Advanced Sync Options (CreateNamespace, PruneLast, Retry...)'}
+                      </button>
+                      <span className="text-[11px] font-mono text-[#8C96AA]">
+                        {[
+                          syncPolicy.syncOptions.createNamespace && 'CreateNamespace',
+                          syncPolicy.syncOptions.pruneLast && 'PruneLast',
+                          syncPolicy.syncOptions.serverSideApply && 'ServerSideApply',
+                          syncPolicy.syncOptions.applyOutOfSyncOnly && 'ApplyOutOfSyncOnly',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ') || 'No extra syncOptions'}
+                      </span>
+                    </div>
 
                     {showAdvancedSync && (
-                      <div className="mt-3 pt-3 border-t border-[#232836] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs text-[#C8D0E0]">
-                        {[
-                          { key: 'createNamespace', label: 'Create Namespace' },
-                          { key: 'serverSideApply', label: 'Server-Side Apply' },
-                          { key: 'applyOutOfSyncOnly', label: 'Apply Out of Sync Only' },
-                          { key: 'pruneLast', label: 'Prune Last' },
-                          { key: 'respectIgnoreDifferences', label: 'Respect Ignore Differences' },
-                          { key: 'skipDryRunOnMissingResource', label: 'Skip Dry Run on Missing Resource' },
-                          { key: 'force', label: 'Force (--force)' },
-                          { key: 'replace', label: 'Replace (kubectl replace)' },
-                        ].map((opt) => (
-                          <label key={opt.key} className="flex items-center gap-2 cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={
-                                syncPolicy.syncOptions[
-                                  opt.key as keyof typeof syncPolicy.syncOptions
-                                ] as boolean
-                              }
+                      <div className="mt-3 pt-3 border-t border-[#232836] space-y-3">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs text-[#C8D0E0]">
+                          {[
+                            { key: 'createNamespace', label: 'Create Namespace (CreateNamespace=true)' },
+                            { key: 'serverSideApply', label: 'Server-Side Apply' },
+                            { key: 'applyOutOfSyncOnly', label: 'Apply Out of Sync Only' },
+                            { key: 'pruneLast', label: 'Prune Last (PruneLast=true)' },
+                            { key: 'respectIgnoreDifferences', label: 'Respect Ignore Differences' },
+                            { key: 'skipDryRunOnMissingResource', label: 'Skip Dry Run on Missing Resource' },
+                            { key: 'force', label: 'Force (--force)' },
+                            { key: 'replace', label: 'Replace (kubectl replace)' },
+                          ].map((opt) => (
+                            <label key={opt.key} className="flex items-center gap-2 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={
+                                  syncPolicy.syncOptions[
+                                    opt.key as keyof typeof syncPolicy.syncOptions
+                                  ] as boolean
+                                }
+                                onChange={(e) =>
+                                  setSyncPolicy((prev) => ({
+                                    ...prev,
+                                    syncOptions: {
+                                      ...prev.syncOptions,
+                                      [opt.key]: e.target.checked,
+                                    },
+                                  }))
+                                }
+                              />
+                              <span>{opt.label}</span>
+                            </label>
+                          ))}
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-[#1D2333] text-xs text-[#C8D0E0]">
+                          <div>
+                            <label className="block text-[11px] text-[#8C96AA] mb-1">
+                              Prune Propagation Policy
+                            </label>
+                            <select
+                              value={syncPolicy.syncOptions.prunePropagationPolicy || 'foreground'}
                               onChange={(e) =>
                                 setSyncPolicy((prev) => ({
                                   ...prev,
                                   syncOptions: {
                                     ...prev.syncOptions,
-                                    [opt.key]: e.target.checked,
+                                    prunePropagationPolicy: e.target.value as
+                                      | 'foreground'
+                                      | 'background'
+                                      | 'orphan',
+                                  },
+                                }))
+                              }
+                              className="w-full rounded border border-[#262C3D] bg-[#0D1017] px-2.5 py-1.5 text-xs text-white"
+                            >
+                              <option value="foreground">foreground</option>
+                              <option value="background">background</option>
+                              <option value="orphan">orphan</option>
+                            </select>
+                          </div>
+
+                          <label className="flex items-center gap-2 cursor-pointer pt-4">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(syncPolicy.retry?.enabled)}
+                              onChange={(e) =>
+                                setSyncPolicy((prev) => ({
+                                  ...prev,
+                                  retry: {
+                                    enabled: e.target.checked,
+                                    limit: prev.retry?.limit || 5,
+                                    backoffDuration: prev.retry?.backoffDuration || '5s',
+                                    backoffFactor: prev.retry?.backoffFactor || 2,
+                                    maxDuration: prev.retry?.maxDuration || '3m',
                                   },
                                 }))
                               }
                             />
-                            <span>{opt.label}</span>
+                            <span>Enable Retry on Sync Failure</span>
                           </label>
-                        ))}
+
+                          {syncPolicy.retry?.enabled && (
+                            <div>
+                              <label className="block text-[11px] text-[#8C96AA] mb-1">Retry Limit</label>
+                              <input
+                                type="number"
+                                min={1}
+                                max={20}
+                                value={syncPolicy.retry.limit}
+                                onChange={(e) =>
+                                  setSyncPolicy((prev) => ({
+                                    ...prev,
+                                    retry: {
+                                      enabled: true,
+                                      limit: Number(e.target.value) || 5,
+                                      backoffDuration: prev.retry?.backoffDuration || '5s',
+                                      backoffFactor: prev.retry?.backoffFactor || 2,
+                                      maxDuration: prev.retry?.maxDuration || '3m',
+                                    },
+                                  }))
+                                }
+                                className="w-full rounded border border-[#262C3D] bg-[#0D1017] px-2.5 py-1.5 text-xs font-mono text-white"
+                              />
+                            </div>
+                          )}
+                        </div>
                       </div>
                     )}
                   </div>

@@ -2,6 +2,8 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   FileCode2,
   GitPullRequest,
   Loader2,
@@ -30,6 +32,23 @@ export interface VisualManifestBuilderProps {
   }) => void;
 }
 
+interface EnvVarItem {
+  name: string;
+  mode: 'value' | 'configMapKeyRef';
+  value: string;
+  configMapName: string;
+  configMapKey: string;
+}
+
+interface TolerationItem {
+  key: string;
+  operator: 'Equal' | 'Exists';
+  value: string;
+  effect: 'NoSchedule' | 'PreferNoSchedule' | 'NoExecute';
+}
+
+type AffinityPreset = 'none' | 'podAntiAffinity' | 'topologySpread' | 'custom';
+
 export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
   initialSpec,
   defaultRepoId,
@@ -42,56 +61,160 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
 
   const gitRepos = gitops.repositories.filter((r) => r.type === 'Git');
 
+  // 1. Workload & Container
   const [appName, setAppName] = useState(String(initialSpec?.name || initialSpec?.appName || 'my-service'));
   const [namespace, setNamespace] = useState(String(initialSpec?.namespace || 'default'));
   const [workloadKind, setWorkloadKind] = useState<string>(String(initialSpec?.workloadKind || 'Deployment'));
   const [image, setImage] = useState(String(initialSpec?.image || 'ghcr.io/org/service'));
   const [imageTag, setImageTag] = useState(String(initialSpec?.imageTag || 'v1.0.0'));
+  const [imageDigest, setImageDigest] = useState(String(initialSpec?.imageDigest || ''));
   const [replicas, setReplicas] = useState<number>(Number(initialSpec?.replicas || 2));
   const [containerPort, setContainerPort] = useState<number>(
     Number(initialSpec?.containerPort || initialSpec?.ports?.[0]?.containerPort || 8080)
   );
   const [cronSchedule, setCronSchedule] = useState(String(initialSpec?.cronSchedule || '0 * * * *'));
+
+  // 2. Deployment Strategy & Rollout Strategy
+  const [deployStrategyType, setDeployStrategyType] = useState<'RollingUpdate' | 'Recreate'>(
+    initialSpec?.strategy?.type === 'Recreate' ? 'Recreate' : 'RollingUpdate'
+  );
+  const [maxSurge, setMaxSurge] = useState(String(initialSpec?.strategy?.rollingUpdate?.maxSurge ?? '25%'));
+  const [maxUnavailable, setMaxUnavailable] = useState(
+    String(initialSpec?.strategy?.rollingUpdate?.maxUnavailable ?? '25%')
+  );
   const [rolloutStrategy, setRolloutStrategy] = useState<'canary' | 'blueGreen'>(
     initialSpec?.rollout?.strategy === 'blueGreen' ? 'blueGreen' : 'canary'
   );
 
-  // Resources & GPU
+  // 3. Resources & GPU
   const [cpuRequest, setCpuRequest] = useState(String(initialSpec?.resources?.cpuRequest || '200m'));
   const [cpuLimit, setCpuLimit] = useState(String(initialSpec?.resources?.cpuLimit || '1000m'));
   const [memoryRequest, setMemoryRequest] = useState(String(initialSpec?.resources?.memoryRequest || '256Mi'));
   const [memoryLimit, setMemoryLimit] = useState(String(initialSpec?.resources?.memoryLimit || '1Gi'));
   const [gpuCount, setGpuCount] = useState<number>(Number(initialSpec?.resources?.gpuCount || 0));
 
-  // Networking & Storage
+  // 4. Networking & Ingress & Storage
   const [enableService, setEnableService] = useState<boolean>(initialSpec?.service?.enabled ?? true);
   const [serviceType, setServiceType] = useState(String(initialSpec?.service?.type || 'ClusterIP'));
   const [servicePort, setServicePort] = useState<number>(Number(initialSpec?.service?.port || 80));
+
   const [enableIngress, setEnableIngress] = useState<boolean>(Boolean(initialSpec?.ingress?.enabled));
   const [ingressHost, setIngressHost] = useState(String(initialSpec?.ingress?.host || ''));
+  const [ingressClassName, setIngressClassName] = useState(
+    String(initialSpec?.ingress?.ingressClassName || 'nginx')
+  );
+  const [ingressTlsEnabled, setIngressTlsEnabled] = useState<boolean>(
+    Boolean(initialSpec?.ingress?.tlsEnabled ?? initialSpec?.ingress?.tlsSecretName)
+  );
   const [ingressTlsSecret, setIngressTlsSecret] = useState(String(initialSpec?.ingress?.tlsSecretName || ''));
+
   const [enablePvc, setEnablePvc] = useState<boolean>(Boolean(initialSpec?.storage?.enabled));
   const [pvcSize, setPvcSize] = useState(String(initialSpec?.storage?.size || '10Gi'));
   const [pvcMountPath, setPvcMountPath] = useState(String(initialSpec?.storage?.mountPath || '/var/lib/app/data'));
   const [storageClassName, setStorageClassName] = useState(String(initialSpec?.storage?.storageClassName || ''));
 
-  // Scaling, Probes, Security, PDB
+  // 5. Scaling (HPA) & Health Checks (Liveness, Readiness, Startup Probes)
   const [enableHpa, setEnableHpa] = useState<boolean>(Boolean(initialSpec?.hpa?.enabled));
   const [hpaMin, setHpaMin] = useState<number>(Number(initialSpec?.hpa?.minReplicas || 2));
   const [hpaMax, setHpaMax] = useState<number>(Number(initialSpec?.hpa?.maxReplicas || 8));
   const [hpaCpu, setHpaCpu] = useState<number>(Number(initialSpec?.hpa?.targetCpuUtilization || 75));
+
   const [enableProbes, setEnableProbes] = useState<boolean>(true);
-  const [livenessPath, setLivenessPath] = useState('/healthz');
-  const [readinessPath, setReadinessPath] = useState('/ready');
+  const [livenessEnabled, setLivenessEnabled] = useState<boolean>(
+    initialSpec?.probes?.livenessProbe?.enabled ?? true
+  );
+  const [livenessPath, setLivenessPath] = useState(
+    String(initialSpec?.probes?.livenessProbe?.path || '/healthz')
+  );
+  const [readinessEnabled, setReadinessEnabled] = useState<boolean>(
+    initialSpec?.probes?.readinessProbe?.enabled ?? true
+  );
+  const [readinessPath, setReadinessPath] = useState(
+    String(initialSpec?.probes?.readinessProbe?.path || '/ready')
+  );
+  const [startupEnabled, setStartupEnabled] = useState<boolean>(
+    Boolean(initialSpec?.probes?.startupProbe?.enabled)
+  );
+  const [startupPath, setStartupPath] = useState(
+    String(initialSpec?.probes?.startupProbe?.path || '/healthz')
+  );
+  const [startupFailureThreshold, setStartupFailureThreshold] = useState<number>(
+    Number(initialSpec?.probes?.startupProbe?.failureThreshold || 12)
+  );
+  const [startupPeriodSeconds, setStartupPeriodSeconds] = useState<number>(
+    Number(initialSpec?.probes?.startupProbe?.periodSeconds || 5)
+  );
+
+  // Security & PDB
   const [runAsNonRoot, setRunAsNonRoot] = useState<boolean>(initialSpec?.securityContext?.runAsNonRoot ?? true);
-  const [readOnlyRootFs, setReadOnlyRootFs] = useState<boolean>(Boolean(initialSpec?.securityContext?.readOnlyRootFilesystem));
+  const [readOnlyRootFs, setReadOnlyRootFs] = useState<boolean>(
+    Boolean(initialSpec?.securityContext?.readOnlyRootFilesystem)
+  );
   const [enablePdb, setEnablePdb] = useState<boolean>(Boolean(initialSpec?.pdb?.enabled));
 
-  // ConfigMap & SecretRefs (never inline secrets)
-  const [configVars, setConfigVars] = useState<{ key: string; value: string }[]>([]);
-  const [secretRefs, setSecretRefs] = useState<{ name: string; secretName: string; secretKey: string }[]>([]);
+  // 6. Configuration (Env Vars, ConfigMaps) & Secrets (SecretKeyRef, envFrom SecretRefs, ImagePullSecret)
+  const [envVars, setEnvVars] = useState<EnvVarItem[]>(() => {
+    const raw = Array.isArray(initialSpec?.envVars) ? initialSpec.envVars : [];
+    return raw
+      .filter((item: any) => item && item.name && !item.secretName)
+      .map((item: any) => ({
+        name: String(item.name || ''),
+        mode: item.configMapName ? 'configMapKeyRef' : 'value',
+        value: String(item.value || ''),
+        configMapName: String(item.configMapName || ''),
+        configMapKey: String(item.configMapKey || ''),
+      }));
+  });
+  const [configVars, setConfigVars] = useState<{ key: string; value: string }[]>(() => {
+    const cm = initialSpec?.configMapData;
+    if (!cm || typeof cm !== 'object') return [];
+    return Object.entries(cm).map(([k, v]) => ({ key: String(k), value: String(v ?? '') }));
+  });
+  const [secretRefs, setSecretRefs] = useState<{ name: string; secretName: string; secretKey: string }[]>(() => {
+    const raw = Array.isArray(initialSpec?.envVars) ? initialSpec.envVars : [];
+    return raw
+      .filter((item: any) => item && item.secretName)
+      .map((item: any) => ({
+        name: String(item.name || ''),
+        secretName: String(item.secretName || ''),
+        secretKey: String(item.secretKey || item.name || ''),
+      }));
+  });
+  const [secretRefNamesText, setSecretRefNamesText] = useState<string>(
+    Array.isArray(initialSpec?.secretRefNames) ? initialSpec.secretRefNames.join(', ') : ''
+  );
   const [imagePullSecretName, setImagePullSecretName] = useState(
     String(initialSpec?.imagePullSecretName || gitops.containerRegistries[0]?.imagePullSecretName || '')
+  );
+
+  // 7. Scheduling (nodeSelector, tolerations, affinity)
+  const [showScheduling, setShowScheduling] = useState<boolean>(
+    Boolean(
+      (initialSpec?.nodeSelector && Object.keys(initialSpec.nodeSelector).length > 0) ||
+        (Array.isArray(initialSpec?.tolerations) && initialSpec.tolerations.length > 0) ||
+        initialSpec?.affinity
+    )
+  );
+  const [nodeSelectors, setNodeSelectors] = useState<{ key: string; value: string }[]>(() => {
+    const ns = initialSpec?.nodeSelector;
+    if (!ns || typeof ns !== 'object') return [];
+    return Object.entries(ns).map(([k, v]) => ({ key: String(k), value: String(v ?? '') }));
+  });
+  const [tolerations, setTolerations] = useState<TolerationItem[]>(() => {
+    const t = Array.isArray(initialSpec?.tolerations) ? initialSpec.tolerations : [];
+    return t.map((item: any) => ({
+      key: String(item.key || ''),
+      operator: item.operator === 'Exists' ? 'Exists' : 'Equal',
+      value: String(item.value || ''),
+      effect:
+        item.effect === 'PreferNoSchedule' || item.effect === 'NoExecute' ? item.effect : 'NoSchedule',
+    }));
+  });
+  const [affinityPreset, setAffinityPreset] = useState<AffinityPreset>(
+    initialSpec?.affinity ? 'custom' : 'none'
+  );
+  const [customAffinityJson, setCustomAffinityJson] = useState<string>(
+    initialSpec?.affinity ? JSON.stringify(initialSpec.affinity, null, 2) : ''
   );
 
   // Output & Git Commit Settings
@@ -114,78 +237,211 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
     }
   }, [gitRepos, repoId]);
 
-  const buildSpecPayload = (): Record<string, unknown> => ({
-    name: appName.trim(),
-    namespace: namespace.trim() || 'default',
-    workloadKind,
-    image: image.trim(),
-    imageTag: imageTag.trim() || 'latest',
-    replicas,
-    containerPort,
-    ports: [{ name: 'http', containerPort, protocol: 'TCP' }],
-    cronSchedule: workloadKind === 'CronJob' ? cronSchedule : undefined,
-    rollout: workloadKind === 'Rollout' ? { strategy: rolloutStrategy } : undefined,
-    resources: {
-      cpuRequest,
-      cpuLimit,
-      memoryRequest,
-      memoryLimit,
-      ...(gpuCount > 0 ? { gpuCount, gpuResource: 'nvidia.com/gpu' } : {}),
-    },
-    service: { enabled: enableService, type: serviceType, port: servicePort },
-    ingress: {
-      enabled: enableIngress,
-      host: ingressHost.trim() || `${appName.trim()}.apps.internal`,
-      tlsSecretName: ingressTlsSecret.trim() || undefined,
-    },
-    storage: {
-      enabled: enablePvc,
-      size: pvcSize,
-      mountPath: pvcMountPath,
-      storageClassName: storageClassName.trim() || undefined,
-    },
-    hpa: {
-      enabled: enableHpa,
-      minReplicas: hpaMin,
-      maxReplicas: hpaMax,
-      targetCpuUtilization: hpaCpu,
-    },
-    probes: enableProbes
-      ? {
-          livenessProbe: { enabled: true, type: 'httpGet', path: livenessPath, port: containerPort },
-          readinessProbe: { enabled: true, type: 'httpGet', path: readinessPath, port: containerPort },
-        }
-      : {},
-    securityContext: {
-      runAsNonRoot,
-      readOnlyRootFilesystem: readOnlyRootFs,
-      allowPrivilegeEscalation: false,
-    },
-    pdb: { enabled: enablePdb, minAvailable: 1 },
-    configMapData: Object.fromEntries(configVars.filter((v) => v.key.trim()).map((v) => [v.key.trim(), v.value])),
-    envVars: secretRefs
-      .filter((s) => s.name.trim() && s.secretName.trim())
-      .map((s) => ({
-        name: s.name.trim(),
-        secretName: s.secretName.trim(),
-        secretKey: s.secretKey.trim() || s.name.trim(),
-      })),
-    imagePullSecretName: imagePullSecretName.trim() || undefined,
-  });
+  const buildAffinityPayload = (): Record<string, unknown> | undefined => {
+    const cleanName = appName.trim() || 'my-service';
+    if (affinityPreset === 'none') return undefined;
+    if (affinityPreset === 'podAntiAffinity') {
+      return {
+        podAntiAffinity: {
+          preferredDuringSchedulingIgnoredDuringExecution: [
+            {
+              weight: 100,
+              podAffinityTerm: {
+                labelSelector: {
+                  matchExpressions: [
+                    { key: 'app.kubernetes.io/name', operator: 'In', values: [cleanName] },
+                  ],
+                },
+                topologyKey: 'kubernetes.io/hostname',
+              },
+            },
+          ],
+        },
+      };
+    }
+    if (affinityPreset === 'topologySpread') {
+      return {
+        podAntiAffinity: {
+          preferredDuringSchedulingIgnoredDuringExecution: [
+            {
+              weight: 100,
+              podAffinityTerm: {
+                labelSelector: {
+                  matchExpressions: [
+                    { key: 'app.kubernetes.io/name', operator: 'In', values: [cleanName] },
+                  ],
+                },
+                topologyKey: 'topology.kubernetes.io/zone',
+              },
+            },
+          ],
+        },
+      };
+    }
+    if (affinityPreset === 'custom' && customAffinityJson.trim()) {
+      return JSON.parse(customAffinityJson) as Record<string, unknown>;
+    }
+    return undefined;
+  };
+
+  const buildSpecPayload = (): Record<string, unknown> => {
+    const combinedEnvVars: Record<string, unknown>[] = [];
+    for (const ev of envVars) {
+      const name = ev.name.trim();
+      if (!name) continue;
+      if (ev.mode === 'configMapKeyRef' && ev.configMapName.trim()) {
+        combinedEnvVars.push({
+          name,
+          configMapName: ev.configMapName.trim(),
+          configMapKey: ev.configMapKey.trim() || name,
+        });
+      } else {
+        combinedEnvVars.push({ name, value: ev.value });
+      }
+    }
+    for (const sr of secretRefs) {
+      if (sr.name.trim() && sr.secretName.trim()) {
+        combinedEnvVars.push({
+          name: sr.name.trim(),
+          secretName: sr.secretName.trim(),
+          secretKey: sr.secretKey.trim() || sr.name.trim(),
+        });
+      }
+    }
+
+    const secretRefNames = secretRefNamesText
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const nodeSelectorObj = Object.fromEntries(
+      nodeSelectors.filter((ns) => ns.key.trim()).map((ns) => [ns.key.trim(), ns.value.trim()])
+    );
+
+    const tolerationsList = tolerations
+      .filter((t) => t.key.trim())
+      .map((t) => ({
+        key: t.key.trim(),
+        operator: t.operator,
+        ...(t.operator === 'Equal' ? { value: t.value.trim() } : {}),
+        effect: t.effect,
+      }));
+
+    const affinityObj = buildAffinityPayload();
+
+    const probesPayload: Record<string, unknown> = {};
+    if (enableProbes) {
+      if (livenessEnabled) {
+        probesPayload.livenessProbe = {
+          enabled: true,
+          type: 'httpGet',
+          path: livenessPath || '/healthz',
+          port: containerPort,
+        };
+      }
+      if (readinessEnabled) {
+        probesPayload.readinessProbe = {
+          enabled: true,
+          type: 'httpGet',
+          path: readinessPath || '/ready',
+          port: containerPort,
+        };
+      }
+      if (startupEnabled) {
+        probesPayload.startupProbe = {
+          enabled: true,
+          type: 'httpGet',
+          path: startupPath || '/healthz',
+          port: containerPort,
+          initialDelaySeconds: 0,
+          periodSeconds: startupPeriodSeconds,
+          failureThreshold: startupFailureThreshold,
+        };
+      }
+    }
+
+    return {
+      name: appName.trim(),
+      namespace: namespace.trim() || 'default',
+      workloadKind,
+      image: image.trim(),
+      imageTag: imageTag.trim() || 'latest',
+      ...(imageDigest.trim() ? { imageDigest: imageDigest.trim() } : {}),
+      replicas,
+      containerPort,
+      ports: [{ name: 'http', containerPort, protocol: 'TCP' }],
+      cronSchedule: workloadKind === 'CronJob' ? cronSchedule : undefined,
+      strategy:
+        workloadKind === 'Deployment'
+          ? deployStrategyType === 'Recreate'
+            ? { type: 'Recreate' }
+            : {
+                type: 'RollingUpdate',
+                rollingUpdate: {
+                  maxSurge: maxSurge.trim() || '25%',
+                  maxUnavailable: maxUnavailable.trim() || '25%',
+                },
+              }
+          : undefined,
+      rollout: workloadKind === 'Rollout' ? { strategy: rolloutStrategy } : undefined,
+      resources: {
+        cpuRequest,
+        cpuLimit,
+        memoryRequest,
+        memoryLimit,
+        ...(gpuCount > 0 ? { gpuCount, gpuResource: 'nvidia.com/gpu' } : {}),
+      },
+      service: { enabled: enableService, type: serviceType, port: servicePort },
+      ingress: {
+        enabled: enableIngress,
+        host: ingressHost.trim() || `${appName.trim()}.apps.internal`,
+        ingressClassName: ingressClassName.trim() || 'nginx',
+        tlsEnabled: ingressTlsEnabled && Boolean(ingressTlsSecret.trim()),
+        tlsSecretName: ingressTlsSecret.trim() || undefined,
+      },
+      storage: {
+        enabled: enablePvc,
+        size: pvcSize,
+        mountPath: pvcMountPath,
+        storageClassName: storageClassName.trim() || undefined,
+      },
+      hpa: {
+        enabled: enableHpa,
+        minReplicas: hpaMin,
+        maxReplicas: hpaMax,
+        targetCpuUtilization: hpaCpu,
+      },
+      probes: probesPayload,
+      securityContext: {
+        runAsNonRoot,
+        readOnlyRootFilesystem: readOnlyRootFs,
+        allowPrivilegeEscalation: false,
+      },
+      pdb: { enabled: enablePdb, minAvailable: 1 },
+      configMapData: Object.fromEntries(configVars.filter((v) => v.key.trim()).map((v) => [v.key.trim(), v.value])),
+      envVars: combinedEnvVars,
+      ...(secretRefNames.length > 0 ? { secretRefNames } : {}),
+      imagePullSecretName: imagePullSecretName.trim() || undefined,
+      ...(Object.keys(nodeSelectorObj).length > 0 ? { nodeSelector: nodeSelectorObj } : {}),
+      ...(tolerationsList.length > 0 ? { tolerations: tolerationsList } : {}),
+      ...(affinityObj ? { affinity: affinityObj } : {}),
+    };
+  };
 
   const handleGeneratePreview = async () => {
     setGenerating(true);
     setErrorMsg('');
     try {
+      const spec = buildSpecPayload();
       const res = await cdApi.generateManifests({
-        spec: buildSpecPayload(),
+        spec,
         outputFormat,
         basePath: basePath.trim() || `apps/${appName.trim()}`,
       });
       setGeneratedFiles(res.files || []);
       setWarnings(res.warnings || []);
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Manifest generation failed.');
+      setErrorMsg(err?.message || 'Manifest generation failed (check JSON syntax if using custom affinity).');
     } finally {
       setGenerating(false);
     }
@@ -199,11 +455,12 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
     setCommitting(true);
     setErrorMsg('');
     try {
+      const spec = buildSpecPayload();
       const effectivePath = basePath.trim() || `apps/${appName.trim()}`;
       const res = await cdApi.commitManifests({
         repositoryId: repoId,
         branch: branch.trim() || 'main',
-        spec: buildSpecPayload(),
+        spec,
         outputFormat,
         basePath: effectivePath,
         commitMode,
@@ -241,7 +498,7 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
               <span>Visual Manifest Builder (Kubernetes YAML · Helm Chart · Kustomize)</span>
             </div>
             <p className="text-[11px] text-[#8C96AA] mt-0.5">
-              Hardened securityContext defaults enabled. Secrets use Kubernetes SecretKeyRef only (no plaintext values).
+              Hardened securityContext defaults enabled. Secrets use Kubernetes SecretKeyRef / SecretRef only (no plaintext values).
             </p>
           </div>
           <div className="flex items-center gap-1.5 rounded border border-[#262C3D] bg-[#0B0E14] p-0.5">
@@ -264,7 +521,7 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
           </div>
         </div>
 
-        {/* Workload & Image */}
+        {/* Workload & Container */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           <div>
             <label className="block text-[11px] text-[#8C96AA] mb-1">Workload Kind</label>
@@ -330,7 +587,115 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
           </div>
         </div>
 
-        {/* Conditional Workload Options */}
+        {/* Container Digest & Registry Credentials */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div>
+            <label className="block text-[11px] text-[#8C96AA] mb-1">Target Namespace</label>
+            <input
+              type="text"
+              value={namespace}
+              onChange={(e) => setNamespace(e.target.value)}
+              placeholder="default"
+              className="w-full rounded border border-[#262C3D] bg-[#0D1017] px-2.5 py-1.5 text-xs font-mono text-white"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] text-[#8C96AA] mb-1">Image Digest (Optional, Immutable)</label>
+            <input
+              type="text"
+              value={imageDigest}
+              onChange={(e) => setImageDigest(e.target.value)}
+              placeholder="sha256:..."
+              className="w-full rounded border border-[#262C3D] bg-[#0D1017] px-2.5 py-1.5 text-xs font-mono text-white"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] text-[#8C96AA] mb-1">Registry Credentials (ImagePullSecret)</label>
+            <div className="flex gap-1.5">
+              {gitops.containerRegistries.length > 0 && (
+                <select
+                  value={
+                    gitops.containerRegistries.some((r) => r.imagePullSecretName === imagePullSecretName)
+                      ? imagePullSecretName
+                      : '__custom__'
+                  }
+                  onChange={(e) => {
+                    if (e.target.value !== '__custom__') {
+                      setImagePullSecretName(e.target.value);
+                    }
+                  }}
+                  className="w-1/2 rounded border border-[#262C3D] bg-[#0D1017] px-2 py-1.5 text-xs text-white"
+                >
+                  <option value="">None (Public)</option>
+                  {gitops.containerRegistries.map((r) => (
+                    <option key={r.id} value={r.imagePullSecretName}>
+                      {r.name}
+                    </option>
+                  ))}
+                  <option value="__custom__">Custom Secret</option>
+                </select>
+              )}
+              <input
+                type="text"
+                value={imagePullSecretName}
+                onChange={(e) => setImagePullSecretName(e.target.value)}
+                placeholder="registry-pull-secret"
+                className="flex-1 rounded border border-[#262C3D] bg-[#0D1017] px-2 py-1.5 text-xs font-mono text-white"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Deployment Strategy & Conditional Workload Options */}
+        {workloadKind === 'Deployment' && (
+          <div className="rounded border border-[#232836] bg-[#0D1017] p-3 grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+            <div className="sm:col-span-2">
+              <label className="block text-[11px] font-semibold text-[#38C6F4] mb-1.5">
+                Deployment Strategy
+              </label>
+              <div className="flex items-center gap-4 text-xs text-[#C8D0E0]">
+                {(['RollingUpdate', 'Recreate'] as const).map((strat) => (
+                  <label key={strat} className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="deployStrategyType"
+                      checked={deployStrategyType === strat}
+                      onChange={() => setDeployStrategyType(strat)}
+                    />
+                    <span>
+                      {strat === 'RollingUpdate' ? 'Rolling Update (Zero-Downtime)' : 'Recreate (Terminate First)'}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            </div>
+            {deployStrategyType === 'RollingUpdate' && (
+              <>
+                <div>
+                  <label className="block text-[11px] text-[#8C96AA] mb-1">Max Surge</label>
+                  <input
+                    type="text"
+                    value={maxSurge}
+                    onChange={(e) => setMaxSurge(e.target.value)}
+                    placeholder="25% or 1"
+                    className="w-full rounded border border-[#262C3D] bg-[#141822] px-2 py-1 text-xs font-mono text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-[#8C96AA] mb-1">Max Unavailable</label>
+                  <input
+                    type="text"
+                    value={maxUnavailable}
+                    onChange={(e) => setMaxUnavailable(e.target.value)}
+                    placeholder="25% or 0"
+                    className="w-full rounded border border-[#262C3D] bg-[#141822] px-2 py-1 text-xs font-mono text-white"
+                  />
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
         {workloadKind === 'CronJob' && (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
@@ -449,11 +814,11 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
         </div>
 
         {/* Sub-panels for toggled options */}
-        {(enableIngress || enablePvc || enableHpa || enableService) && (
+        {(enableIngress || enablePvc || enableHpa || enableService || enableProbes) && (
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3 rounded border border-[#232836] bg-[#0D1017] p-3">
             {enableService && (
               <div className="space-y-1.5">
-                <div className="text-[11px] font-semibold text-[#38C6F4]">Service Settings</div>
+                <div className="text-[11px] font-semibold text-[#38C6F4]">Networking (Service)</div>
                 <div className="flex gap-2">
                   <select
                     value={serviceType}
@@ -475,7 +840,17 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
             )}
             {enableIngress && (
               <div className="space-y-1.5">
-                <div className="text-[11px] font-semibold text-[#38C6F4]">Ingress & TLS</div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold text-[#38C6F4]">Ingress & TLS</span>
+                  <label className="flex items-center gap-1 text-[11px] text-[#C8D0E0] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={ingressTlsEnabled}
+                      onChange={(e) => setIngressTlsEnabled(e.target.checked)}
+                    />
+                    <span>TLS</span>
+                  </label>
+                </div>
                 <input
                   type="text"
                   value={ingressHost}
@@ -483,13 +858,25 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
                   placeholder="app.example.com"
                   className="w-full rounded border border-[#262C3D] bg-[#141822] px-2 py-1 text-xs font-mono text-white"
                 />
-                <input
-                  type="text"
-                  value={ingressTlsSecret}
-                  onChange={(e) => setIngressTlsSecret(e.target.value)}
-                  placeholder="TLS Secret name (optional)"
-                  className="w-full rounded border border-[#262C3D] bg-[#141822] px-2 py-1 text-xs font-mono text-white"
-                />
+                <div className="grid grid-cols-2 gap-1.5">
+                  <input
+                    type="text"
+                    value={ingressClassName}
+                    onChange={(e) => setIngressClassName(e.target.value)}
+                    placeholder="Class (nginx, alb)"
+                    className="rounded border border-[#262C3D] bg-[#141822] px-2 py-1 text-xs font-mono text-white"
+                  />
+                  <input
+                    type="text"
+                    value={ingressTlsSecret}
+                    onChange={(e) => {
+                      setIngressTlsSecret(e.target.value);
+                      if (e.target.value.trim()) setIngressTlsEnabled(true);
+                    }}
+                    placeholder="TLS Secret name"
+                    className="rounded border border-[#262C3D] bg-[#141822] px-2 py-1 text-xs font-mono text-white"
+                  />
+                </div>
               </div>
             )}
             {enablePvc && (
@@ -522,7 +909,7 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
             )}
             {enableHpa && (
               <div className="space-y-1.5">
-                <div className="text-[11px] font-semibold text-[#38C6F4]">HPA Min / Max / CPU%</div>
+                <div className="text-[11px] font-semibold text-[#38C6F4]">Scaling (HPA Min / Max / CPU%)</div>
                 <div className="grid grid-cols-3 gap-1.5">
                   <input
                     type="number"
@@ -550,76 +937,232 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
               </div>
             )}
             {enableProbes && (
-              <div className="space-y-1.5">
-                <div className="text-[11px] font-semibold text-[#38C6F4]">HTTP Probes</div>
-                <div className="grid grid-cols-2 gap-1.5">
-                  <input
-                    type="text"
-                    value={livenessPath}
-                    onChange={(e) => setLivenessPath(e.target.value)}
-                    placeholder="/healthz"
-                    className="rounded border border-[#262C3D] bg-[#141822] px-2 py-1 text-xs font-mono text-white"
-                  />
-                  <input
-                    type="text"
-                    value={readinessPath}
-                    onChange={(e) => setReadinessPath(e.target.value)}
-                    placeholder="/ready"
-                    className="rounded border border-[#262C3D] bg-[#141822] px-2 py-1 text-xs font-mono text-white"
-                  />
+              <div className="md:col-span-2 space-y-2">
+                <div className="text-[11px] font-semibold text-[#38C6F4]">
+                  Health Checks (Liveness · Readiness · Startup Probes)
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div className="rounded border border-[#21283B] bg-[#121620] p-2 space-y-1">
+                    <label className="flex items-center gap-1.5 text-[11px] text-[#C8D0E0] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={livenessEnabled}
+                        onChange={(e) => setLivenessEnabled(e.target.checked)}
+                      />
+                      <span>Liveness</span>
+                    </label>
+                    <input
+                      type="text"
+                      disabled={!livenessEnabled}
+                      value={livenessPath}
+                      onChange={(e) => setLivenessPath(e.target.value)}
+                      placeholder="/healthz"
+                      className="w-full rounded border border-[#262C3D] bg-[#141822] px-2 py-1 text-xs font-mono text-white disabled:opacity-40"
+                    />
+                  </div>
+                  <div className="rounded border border-[#21283B] bg-[#121620] p-2 space-y-1">
+                    <label className="flex items-center gap-1.5 text-[11px] text-[#C8D0E0] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={readinessEnabled}
+                        onChange={(e) => setReadinessEnabled(e.target.checked)}
+                      />
+                      <span>Readiness</span>
+                    </label>
+                    <input
+                      type="text"
+                      disabled={!readinessEnabled}
+                      value={readinessPath}
+                      onChange={(e) => setReadinessPath(e.target.value)}
+                      placeholder="/ready"
+                      className="w-full rounded border border-[#262C3D] bg-[#141822] px-2 py-1 text-xs font-mono text-white disabled:opacity-40"
+                    />
+                  </div>
+                  <div className="rounded border border-[#21283B] bg-[#121620] p-2 space-y-1">
+                    <label className="flex items-center gap-1.5 text-[11px] text-[#C8D0E0] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={startupEnabled}
+                        onChange={(e) => setStartupEnabled(e.target.checked)}
+                      />
+                      <span>Startup Probe</span>
+                    </label>
+                    <div className="flex gap-1">
+                      <input
+                        type="text"
+                        disabled={!startupEnabled}
+                        value={startupPath}
+                        onChange={(e) => setStartupPath(e.target.value)}
+                        placeholder="/healthz"
+                        className="flex-1 min-w-0 rounded border border-[#262C3D] bg-[#141822] px-2 py-1 text-xs font-mono text-white disabled:opacity-40"
+                      />
+                      <input
+                        type="number"
+                        min={1}
+                        title="Failure Threshold"
+                        disabled={!startupEnabled}
+                        value={startupFailureThreshold}
+                        onChange={(e) => setStartupFailureThreshold(Number(e.target.value) || 12)}
+                        className="w-12 rounded border border-[#262C3D] bg-[#141822] px-1.5 py-1 text-xs font-mono text-white disabled:opacity-40"
+                      />
+                      <input
+                        type="number"
+                        min={1}
+                        title="Period (s)"
+                        disabled={!startupEnabled}
+                        value={startupPeriodSeconds}
+                        onChange={(e) => setStartupPeriodSeconds(Number(e.target.value) || 5)}
+                        className="w-12 rounded border border-[#262C3D] bg-[#141822] px-1.5 py-1 text-xs font-mono text-white disabled:opacity-40"
+                      />
+                    </div>
+                  </div>
                 </div>
               </div>
             )}
           </div>
         )}
 
-        {/* ConfigMap & SecretRefs */}
+        {/* Configuration (Env Vars & ConfigMap) + Secrets */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          <div className="rounded border border-[#232836] bg-[#0D1017] p-3 space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] font-semibold text-white">ConfigMap Keys</span>
-              <button
-                type="button"
-                onClick={() => setConfigVars((p) => [...p, { key: '', value: '' }])}
-                className="inline-flex items-center gap-1 text-[11px] text-[#38C6F4] hover:underline cursor-pointer"
-              >
-                <Plus className="w-3 h-3" /> Add Config
-              </button>
-            </div>
-            {configVars.map((cv, i) => (
-              <div key={i} className="flex items-center gap-1.5">
-                <input
-                  type="text"
-                  value={cv.key}
-                  onChange={(e) =>
-                    setConfigVars((p) => p.map((x, idx) => (idx === i ? { ...x, key: e.target.value } : x)))
-                  }
-                  placeholder="ENV_KEY"
-                  className="flex-1 rounded border border-[#262C3D] bg-[#141822] px-2 py-1 text-xs font-mono text-white"
-                />
-                <input
-                  type="text"
-                  value={cv.value}
-                  onChange={(e) =>
-                    setConfigVars((p) => p.map((x, idx) => (idx === i ? { ...x, value: e.target.value } : x)))
-                  }
-                  placeholder="value"
-                  className="flex-1 rounded border border-[#262C3D] bg-[#141822] px-2 py-1 text-xs font-mono text-white"
-                />
+          {/* Configuration */}
+          <div className="rounded border border-[#232836] bg-[#0D1017] p-3 space-y-3">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-white">Environment Variables (env)</span>
                 <button
                   type="button"
-                  onClick={() => setConfigVars((p) => p.filter((_, idx) => idx !== i))}
-                  className="p-1 text-[#8C96AA] hover:text-rose-400 cursor-pointer"
+                  onClick={() =>
+                    setEnvVars((p) => [
+                      ...p,
+                      { name: '', mode: 'value', value: '', configMapName: '', configMapKey: '' },
+                    ])
+                  }
+                  className="inline-flex items-center gap-1 text-[11px] text-[#38C6F4] hover:underline cursor-pointer"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
+                  <Plus className="w-3 h-3" /> Add Env Var
                 </button>
               </div>
-            ))}
+              {envVars.map((ev, i) => (
+                <div key={i} className="grid grid-cols-12 gap-1 items-center">
+                  <input
+                    type="text"
+                    value={ev.name}
+                    onChange={(e) =>
+                      setEnvVars((p) => p.map((x, idx) => (idx === i ? { ...x, name: e.target.value } : x)))
+                    }
+                    placeholder="LOG_LEVEL"
+                    className="col-span-4 rounded border border-[#262C3D] bg-[#141822] px-2 py-1 text-xs font-mono text-white"
+                  />
+                  <select
+                    value={ev.mode}
+                    onChange={(e) =>
+                      setEnvVars((p) =>
+                        p.map((x, idx) =>
+                          idx === i ? { ...x, mode: e.target.value as 'value' | 'configMapKeyRef' } : x
+                        )
+                      )
+                    }
+                    className="col-span-3 rounded border border-[#262C3D] bg-[#141822] px-1.5 py-1 text-[11px] text-[#C8D0E0]"
+                  >
+                    <option value="value">Value</option>
+                    <option value="configMapKeyRef">ConfigMapRef</option>
+                  </select>
+                  {ev.mode === 'value' ? (
+                    <input
+                      type="text"
+                      value={ev.value}
+                      onChange={(e) =>
+                        setEnvVars((p) => p.map((x, idx) => (idx === i ? { ...x, value: e.target.value } : x)))
+                      }
+                      placeholder="info"
+                      className="col-span-4 rounded border border-[#262C3D] bg-[#141822] px-2 py-1 text-xs font-mono text-white"
+                    />
+                  ) : (
+                    <div className="col-span-4 flex gap-1">
+                      <input
+                        type="text"
+                        value={ev.configMapName}
+                        onChange={(e) =>
+                          setEnvVars((p) =>
+                            p.map((x, idx) => (idx === i ? { ...x, configMapName: e.target.value } : x))
+                          )
+                        }
+                        placeholder="cm-name"
+                        className="w-1/2 rounded border border-[#262C3D] bg-[#141822] px-1.5 py-1 text-xs font-mono text-white"
+                      />
+                      <input
+                        type="text"
+                        value={ev.configMapKey}
+                        onChange={(e) =>
+                          setEnvVars((p) =>
+                            p.map((x, idx) => (idx === i ? { ...x, configMapKey: e.target.value } : x))
+                          )
+                        }
+                        placeholder="key"
+                        className="w-1/2 rounded border border-[#262C3D] bg-[#141822] px-1.5 py-1 text-xs font-mono text-white"
+                      />
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setEnvVars((p) => p.filter((_, idx) => idx !== i))}
+                    className="col-span-1 p-1 text-[#8C96AA] hover:text-rose-400 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            <div className="space-y-2 pt-2 border-t border-[#1D2333]">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-white">ConfigMap Data (envFrom)</span>
+                <button
+                  type="button"
+                  onClick={() => setConfigVars((p) => [...p, { key: '', value: '' }])}
+                  className="inline-flex items-center gap-1 text-[11px] text-[#38C6F4] hover:underline cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" /> Add ConfigMap Key
+                </button>
+              </div>
+              {configVars.map((cv, i) => (
+                <div key={i} className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={cv.key}
+                    onChange={(e) =>
+                      setConfigVars((p) => p.map((x, idx) => (idx === i ? { ...x, key: e.target.value } : x)))
+                    }
+                    placeholder="CONFIG_KEY"
+                    className="flex-1 rounded border border-[#262C3D] bg-[#141822] px-2 py-1 text-xs font-mono text-white"
+                  />
+                  <input
+                    type="text"
+                    value={cv.value}
+                    onChange={(e) =>
+                      setConfigVars((p) => p.map((x, idx) => (idx === i ? { ...x, value: e.target.value } : x)))
+                    }
+                    placeholder="value"
+                    className="flex-1 rounded border border-[#262C3D] bg-[#141822] px-2 py-1 text-xs font-mono text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setConfigVars((p) => p.filter((_, idx) => idx !== i))}
+                    className="p-1 text-[#8C96AA] hover:text-rose-400 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
           </div>
 
-          <div className="rounded border border-[#232836] bg-[#0D1017] p-3 space-y-2">
+          {/* Secrets */}
+          <div className="rounded border border-[#232836] bg-[#0D1017] p-3 space-y-2.5">
             <div className="flex items-center justify-between">
-              <span className="text-[11px] font-semibold text-white">Secret References (SecretKeyRef)</span>
+              <span className="text-[11px] font-semibold text-white">
+                Existing Secret References (SecretKeyRef)
+              </span>
               <button
                 type="button"
                 onClick={() =>
@@ -669,15 +1212,192 @@ export const VisualManifestBuilder: React.FC<VisualManifestBuilderProps> = ({
               </div>
             ))}
             <div className="pt-1">
+              <label className="block text-[11px] text-[#8C96AA] mb-1">
+                Whole Secret envFrom References (comma-separated)
+              </label>
               <input
                 type="text"
-                value={imagePullSecretName}
-                onChange={(e) => setImagePullSecretName(e.target.value)}
-                placeholder="ImagePullSecret Name (optional)"
+                value={secretRefNamesText}
+                onChange={(e) => setSecretRefNamesText(e.target.value)}
+                placeholder="app-db-secret, oauth-credentials"
                 className="w-full rounded border border-[#262C3D] bg-[#141822] px-2 py-1 text-xs font-mono text-white"
               />
             </div>
           </div>
+        </div>
+
+        {/* Scheduling: nodeSelector, tolerations, affinity */}
+        <div className="rounded border border-[#232836] bg-[#0D1017] p-3 space-y-3">
+          <button
+            type="button"
+            onClick={() => setShowScheduling((v) => !v)}
+            className="w-full flex items-center justify-between text-left cursor-pointer"
+          >
+            <div>
+              <span className="text-[11px] font-semibold text-[#38C6F4]">
+                Scheduling (Node Selector · Tolerations · Affinity)
+              </span>
+              <span className="ml-2 text-[11px] text-[#8C96AA]">
+                {nodeSelectors.length} selectors · {tolerations.length} tolerations · affinity: {affinityPreset}
+              </span>
+            </div>
+            {showScheduling ? (
+              <ChevronUp className="w-4 h-4 text-[#8C96AA]" />
+            ) : (
+              <ChevronDown className="w-4 h-4 text-[#8C96AA]" />
+            )}
+          </button>
+
+          {showScheduling && (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2 border-t border-[#1D2333]">
+              {/* NodeSelector */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold text-white">nodeSelector</span>
+                  <button
+                    type="button"
+                    onClick={() => setNodeSelectors((p) => [...p, { key: 'node-role.kubernetes.io/worker', value: 'true' }])}
+                    className="inline-flex items-center gap-1 text-[11px] text-[#38C6F4] hover:underline cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" /> Add Label
+                  </button>
+                </div>
+                {nodeSelectors.map((ns, i) => (
+                  <div key={i} className="flex items-center gap-1">
+                    <input
+                      type="text"
+                      value={ns.key}
+                      onChange={(e) =>
+                        setNodeSelectors((p) => p.map((x, idx) => (idx === i ? { ...x, key: e.target.value } : x)))
+                      }
+                      placeholder="disktype"
+                      className="flex-1 min-w-0 rounded border border-[#262C3D] bg-[#141822] px-2 py-1 text-xs font-mono text-white"
+                    />
+                    <input
+                      type="text"
+                      value={ns.value}
+                      onChange={(e) =>
+                        setNodeSelectors((p) => p.map((x, idx) => (idx === i ? { ...x, value: e.target.value } : x)))
+                      }
+                      placeholder="ssd"
+                      className="w-24 rounded border border-[#262C3D] bg-[#141822] px-2 py-1 text-xs font-mono text-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setNodeSelectors((p) => p.filter((_, idx) => idx !== i))}
+                      className="p-1 text-[#8C96AA] hover:text-rose-400 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+
+              {/* Tolerations */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold text-white">Tolerations</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setTolerations((p) => [
+                        ...p,
+                        { key: 'dedicated', operator: 'Equal', value: 'backend', effect: 'NoSchedule' },
+                      ])
+                    }
+                    className="inline-flex items-center gap-1 text-[11px] text-[#38C6F4] hover:underline cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" /> Add Toleration
+                  </button>
+                </div>
+                {tolerations.map((tol, i) => (
+                  <div key={i} className="grid grid-cols-12 gap-1 items-center">
+                    <input
+                      type="text"
+                      value={tol.key}
+                      onChange={(e) =>
+                        setTolerations((p) => p.map((x, idx) => (idx === i ? { ...x, key: e.target.value } : x)))
+                      }
+                      placeholder="taint-key"
+                      className="col-span-4 rounded border border-[#262C3D] bg-[#141822] px-1.5 py-1 text-[11px] font-mono text-white"
+                    />
+                    <select
+                      value={tol.operator}
+                      onChange={(e) =>
+                        setTolerations((p) =>
+                          p.map((x, idx) =>
+                            idx === i ? { ...x, operator: e.target.value as 'Equal' | 'Exists' } : x
+                          )
+                        )
+                      }
+                      className="col-span-2 rounded border border-[#262C3D] bg-[#141822] px-1 py-1 text-[11px] text-white"
+                    >
+                      <option value="Equal">=</option>
+                      <option value="Exists">Exists</option>
+                    </select>
+                    <input
+                      type="text"
+                      disabled={tol.operator === 'Exists'}
+                      value={tol.value}
+                      onChange={(e) =>
+                        setTolerations((p) => p.map((x, idx) => (idx === i ? { ...x, value: e.target.value } : x)))
+                      }
+                      placeholder="val"
+                      className="col-span-2 rounded border border-[#262C3D] bg-[#141822] px-1.5 py-1 text-[11px] font-mono text-white disabled:opacity-40"
+                    />
+                    <select
+                      value={tol.effect}
+                      onChange={(e) =>
+                        setTolerations((p) =>
+                          p.map((x, idx) =>
+                            idx === i
+                              ? { ...x, effect: e.target.value as TolerationItem['effect'] }
+                              : x
+                          )
+                        )
+                      }
+                      className="col-span-3 rounded border border-[#262C3D] bg-[#141822] px-1 py-1 text-[11px] text-white"
+                    >
+                      <option value="NoSchedule">NoSchedule</option>
+                      <option value="PreferNoSchedule">PreferNoSched</option>
+                      <option value="NoExecute">NoExecute</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => setTolerations((p) => p.filter((_, idx) => idx !== i))}
+                      className="col-span-1 p-1 text-[#8C96AA] hover:text-rose-400 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+
+              {/* Affinity */}
+              <div className="space-y-2">
+                <span className="block text-[11px] font-semibold text-white">Pod / Node Affinity</span>
+                <select
+                  value={affinityPreset}
+                  onChange={(e) => setAffinityPreset(e.target.value as AffinityPreset)}
+                  className="w-full rounded border border-[#262C3D] bg-[#141822] px-2 py-1 text-xs text-white"
+                >
+                  <option value="none">Default Scheduler Affinity (None)</option>
+                  <option value="podAntiAffinity">Spread Pods Across Nodes (Anti-Affinity)</option>
+                  <option value="topologySpread">Spread Pods Across Availability Zones</option>
+                  <option value="custom">Custom Affinity JSON</option>
+                </select>
+                {affinityPreset === 'custom' && (
+                  <textarea
+                    rows={3}
+                    value={customAffinityJson}
+                    onChange={(e) => setCustomAffinityJson(e.target.value)}
+                    placeholder='{"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": ...}}'
+                    className="w-full rounded border border-[#262C3D] bg-[#141822] px-2 py-1 text-[11px] font-mono text-white"
+                  />
+                )}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Git Target & Actions */}

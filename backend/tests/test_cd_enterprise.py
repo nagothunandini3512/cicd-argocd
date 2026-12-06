@@ -367,11 +367,70 @@ contexts:
                 "workloadKind": "Deployment",
                 "image": "ghcr.io/acme/worker",
                 "imageTag": "1.2.0",
+                "imagePullSecretName": "harbor-pull-secret",
+                "strategy": {"type": "Recreate"},
+                "resources": {
+                    "cpuRequest": "250m",
+                    "cpuLimit": "1000m",
+                    "memoryRequest": "256Mi",
+                    "memoryLimit": "1Gi",
+                },
+                "service": {"enabled": True, "type": "ClusterIP", "port": 80},
+                "ingress": {
+                    "enabled": True,
+                    "host": "worker.acme.example.com",
+                    "ingressClassName": "alb",
+                    "tlsEnabled": True,
+                    "tlsSecretName": "worker-tls",
+                },
+                "storage": {"enabled": True, "size": "20Gi", "mountPath": "/data", "storageClassName": "gp3"},
+                "hpa": {"enabled": True, "minReplicas": 2, "maxReplicas": 6, "targetCpuUtilization": 70},
+                "probes": {
+                    "livenessProbe": {"enabled": True, "type": "httpGet", "path": "/healthz", "port": 8080},
+                    "readinessProbe": {"enabled": True, "type": "httpGet", "path": "/ready", "port": 8080},
+                    "startupProbe": {"enabled": True, "type": "httpGet", "path": "/startup", "port": 8080, "failureThreshold": 12, "periodSeconds": 5},
+                },
+                "envVars": [{"name": "LOG_LEVEL", "value": "info"}],
+                "secretRefNames": ["worker-db-secret"],
+                "nodeSelector": {"workload": "compute"},
+                "tolerations": [{"key": "dedicated", "operator": "Equal", "value": "payments", "effect": "NoSchedule"}],
+                "affinity": {"podAntiAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": []}},
             },
         },
     )
     assert man_gen.status_code == 200
-    assert any("kustomization.yaml" in f["path"] for f in man_gen.json()["files"])
+    gen_files = {f["path"]: f["content"] for f in man_gen.json()["files"]}
+    assert any("kustomization.yaml" in p for p in gen_files)
+    dep_yaml = next(c for p, c in gen_files.items() if p.endswith("deployment.yaml"))
+    assert "type: Recreate" in dep_yaml
+    assert "startupProbe:" in dep_yaml
+    assert "nodeSelector:" in dep_yaml
+    assert "tolerations:" in dep_yaml
+    assert "worker-db-secret" in dep_yaml
+    ing_yaml = next(c for p, c in gen_files.items() if p.endswith("ingress.yaml"))
+    assert "ingressClassName: alb" in ing_yaml
+    assert "secretName: worker-tls" in ing_yaml
+
+    from app.services.cd_manifest_service import normalize_argo_sync_policy
+
+    argo_sp = normalize_argo_sync_policy(
+        {
+            "mode": "Automatic",
+            "autoPrune": True,
+            "selfHeal": True,
+            "allowEmpty": False,
+            "syncOptions": {
+                "createNamespace": True,
+                "pruneLast": True,
+                "serverSideApply": True,
+                "prunePropagationPolicy": "foreground",
+            },
+        }
+    )
+    assert argo_sp["automated"] == {"prune": True, "selfHeal": True, "allowEmpty": False}
+    assert "CreateNamespace=true" in argo_sp["syncOptions"]
+    assert "PruneLast=true" in argo_sp["syncOptions"]
+    assert "ServerSideApply=true" in argo_sp["syncOptions"]
 
     # 8. Freeze window blocks automatic / non-override sync
     win_resp = client.post(

@@ -105,6 +105,8 @@ from app.services.cd_manifest_service import (
     detect_multisource_conflicts,
     generate_manifest_bundle,
     is_valid_dns_label,
+    normalize_argo_source,
+    normalize_argo_sync_policy,
 )
 from app.services.cd_notification_service import (
     deliver_single_notification,
@@ -1276,36 +1278,19 @@ def _build_argo_app_payload(
     ignore_differences: Optional[List[Dict[str, Any]]] = None,
     target_revision: str = "HEAD",
 ) -> Dict[str, Any]:
+    argo_sync_policy = normalize_argo_sync_policy(sync_policy)
     spec: Dict[str, Any] = {
         "project": project_id or "default",
         "destination": {"server": cluster_server, "namespace": namespace},
-        "syncPolicy": sync_policy or {},
+        "syncPolicy": argo_sync_policy,
     }
     if ignore_differences:
         spec["ignoreDifferences"] = ignore_differences
     if len(sources) > 1:
-        spec["sources"] = [
-            {
-                "repoURL": s.get("repoUrl", ""),
-                "targetRevision": s.get("targetRevision") or target_revision or "HEAD",
-                **({"path": s["path"]} if s.get("path") else {}),
-                **({"chart": s["chart"]} if s.get("chart") else {}),
-                **({"ref": s["ref"]} if s.get("ref") else {}),
-                **({"helm": s["helm"]} if s.get("helm") else {}),
-                **({"kustomize": s["kustomize"]} if s.get("kustomize") else {}),
-            }
-            for s in sources
-        ]
+        spec["sources"] = [normalize_argo_source(s, target_revision or "HEAD") for s in sources]
     else:
         primary = sources[0] if sources else {}
-        spec["source"] = {
-            "repoURL": primary.get("repoUrl", ""),
-            "targetRevision": primary.get("targetRevision") or target_revision or "HEAD",
-            **({"path": primary["path"]} if primary.get("path") else {"path": "."}),
-            **({"chart": primary["chart"]} if primary.get("chart") else {}),
-            **({"helm": primary["helm"]} if primary.get("helm") else {}),
-            **({"kustomize": primary["kustomize"]} if primary.get("kustomize") else {}),
-        }
+        spec["source"] = normalize_argo_source(primary, target_revision or "HEAD")
     return {"metadata": {"name": name, "namespace": "argocd"}, "spec": spec}
 
 

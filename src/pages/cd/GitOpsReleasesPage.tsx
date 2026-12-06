@@ -229,9 +229,17 @@ export const GitOpsReleasesPage: React.FC = () => {
   };
 
   const openPromoteModal = (rel: CDRelease) => {
+    const relPromotions = promotions.filter((p) => p.releaseId === rel.id);
+    const completedEnvIds = relPromotions
+      .filter((p) => p.status === 'Completed' || p.status === 'Succeeded' || p.status === 'promoted')
+      .map((p) => p.targetEnvironmentId);
+    const lastCompletedEnvId = completedEnvIds[0] || '';
+    const nextEnv =
+      gitops.environments.find((e) => !completedEnvIds.includes(e.id)) || gitops.environments[0];
+
     setPromoteRelease(rel);
-    setPromoteTargetEnvId(gitops.environments[0]?.id || '');
-    setPromoteSourceEnvId('');
+    setPromoteSourceEnvId(lastCompletedEnvId);
+    setPromoteTargetEnvId(nextEnv?.id || '');
     setPromoteTargetAppId(rel.applicationId || '');
     setPromoteUpdateGit(true);
     setPromoteRepoId(gitops.repositories[0]?.id || '');
@@ -394,6 +402,7 @@ export const GitOpsReleasesPage: React.FC = () => {
                     <th className="py-2.5 px-4">CI Provenance</th>
                     <th className="py-2.5 px-4">SonarQube QG</th>
                     <th className="py-2.5 px-4">Trivy Scan</th>
+                    <th className="py-2.5 px-4">Promotions</th>
                     <th className="py-2.5 px-4">Created</th>
                     <th className="py-2.5 px-4 text-right">Actions</th>
                   </tr>
@@ -403,6 +412,7 @@ export const GitOpsReleasesPage: React.FC = () => {
                     const trivy = getTrivyCounts(rel.trivySummary);
                     const sqPass = (rel.sonarqubeStatus || '').toUpperCase() === 'OK' || (rel.sonarqubeStatus || '').toUpperCase() === 'PASSED';
                     const sqFail = (rel.sonarqubeStatus || '').toUpperCase() === 'ERROR' || (rel.sonarqubeStatus || '').toUpperCase() === 'FAILED';
+                    const relProms = promotions.filter((p) => p.releaseId === rel.id);
                     return (
                       <tr key={rel.id} className="hover:bg-[#171C29]/70">
                         <td className="py-3 px-4">
@@ -462,6 +472,35 @@ export const GitOpsReleasesPage: React.FC = () => {
                               <span className="text-rose-400 font-semibold">SEC: {trivy.secrets}</span>
                             )}
                           </div>
+                        </td>
+                        <td className="py-3 px-4 text-[11px]">
+                          {relProms.length === 0 ? (
+                            <span className="text-[#6F7B91]">Not promoted</span>
+                          ) : (
+                            <div className="flex flex-wrap items-center gap-1">
+                              {relProms.slice(0, 4).map((p) => {
+                                const envName =
+                                  gitops.environments.find((e) => e.id === p.targetEnvironmentId)?.name ||
+                                  p.targetEnvironmentId;
+                                const ok =
+                                  p.status === 'Completed' || p.status === 'Succeeded' || p.status === 'promoted';
+                                return (
+                                  <span
+                                    key={p.id}
+                                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] border ${
+                                      ok
+                                        ? 'border-emerald-500/30 bg-emerald-500/15 text-emerald-300'
+                                        : p.status === 'PendingApproval'
+                                        ? 'border-amber-500/30 bg-amber-500/15 text-amber-300'
+                                        : 'border-rose-500/30 bg-rose-500/15 text-rose-300'
+                                    }`}
+                                  >
+                                    {envName}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 px-4 text-[11px] text-[#8C96AA]">
                           <div>{rel.createdBy}</div>
