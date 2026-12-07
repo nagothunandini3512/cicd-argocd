@@ -475,6 +475,15 @@ def execute_pipeline_creation(db: Session, task_id: str) -> None:
                     if (vrow.metadata_json or {}).get("credentials_id") == aws_cred_id:
                         resolved_ref = vrow.credential_reference
                         break
+            if not resolved_ref:
+                for vrow in vault_aws_rows:
+                    try:
+                        vsec = retrieve_secret(db, sub.id, vrow.credential_reference)
+                        if (vsec.get("credentials_id") or "").strip() == aws_cred_id:
+                            resolved_ref = vrow.credential_reference
+                            break
+                    except Exception:
+                        continue
             synced_from_vault = False
             if resolved_ref:
                 try:

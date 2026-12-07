@@ -496,6 +496,8 @@ export const PipelineStudioPage: React.FC = () => {
             activeBranchCfg.awsConnectorRef ?? baseAwsDefaults?.awsConnectorRef,
           awsCredentialsId:
             activeBranchCfg.awsCredentialsId ?? baseAwsDefaults?.awsCredentialsId,
+          awsSecretRef:
+            activeBranchCfg.awsSecretRef ?? baseAwsDefaults?.awsSecretRef,
           awsRegion: activeBranchCfg.awsRegion || baseAwsDefaults?.awsRegion,
           workingDirectory:
             activeBranchCfg.workingDirectory || baseAwsDefaults?.workingDirectory,
@@ -504,6 +506,14 @@ export const PipelineStudioPage: React.FC = () => {
             activeBranchCfg.varFile !== undefined
               ? activeBranchCfg.varFile
               : baseAwsDefaults?.varFile,
+          autoLoadedVarFiles:
+            activeBranchCfg.autoLoadedVarFiles ?? baseAwsDefaults?.autoLoadedVarFiles,
+          selectedVarFiles:
+            activeBranchCfg.selectedVarFiles ?? baseAwsDefaults?.selectedVarFiles,
+          runtimeVars:
+            activeBranchCfg.runtimeVars ?? baseAwsDefaults?.runtimeVars,
+          planOutFile:
+            activeBranchCfg.planOutFile || baseAwsDefaults?.planOutFile,
         }
       : baseAwsDefaults;
     const repoContext = {

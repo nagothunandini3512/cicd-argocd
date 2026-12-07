@@ -2731,16 +2731,173 @@ export const ConfigurationDrawer: React.FC<ConfigurationDrawerProps> = ({
                   )}
                 </div>
                 {(c.awsAuthMode || 'jenkins_aws_credentials') === 'jenkins_aws_credentials' && (
-                  <div>
-                    <label className={labelCls}>Jenkins AWS Credentials ID *</label>
-                    <input
-                      type="text"
-                      value={c.awsCredentialsId || ''}
-                      onChange={(e) => updateStepCfg('awsCredentialsId', e.target.value)}
-                      placeholder="aws-prod-credentials"
-                      className={monoInputCls}
-                    />
-                  </div>
+                  <>
+                    <div>
+                      <label className={labelCls}>Jenkins AWS Credentials ID *</label>
+                      <input
+                        type="text"
+                        value={c.awsCredentialsId || ''}
+                        onChange={(e) => updateStepCfg('awsCredentialsId', e.target.value)}
+                        placeholder="aws-prod-credentials"
+                        className={monoInputCls}
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setShowAwsSyncForm((v) => !v)}
+                        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-amber-300 hover:text-amber-200 cursor-pointer"
+                      >
+                        <KeyRound className="w-3.5 h-3.5" />
+                        {showAwsSyncForm
+                          ? 'Hide AWS Credential Sync Form'
+                          : 'Create / Update AWS Access Keys in Jenkins'}
+                      </button>
+                      {syncedAwsMsg && (
+                        <span className="inline-flex items-center gap-1 text-[11px] text-emerald-300">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          {syncedAwsMsg}
+                        </span>
+                      )}
+                    </div>
+
+                    {showAwsSyncForm && (
+                      <div className="space-y-2.5 p-3 rounded-md border border-amber-700/40 bg-[#0A0F14]">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div>
+                            <label className={labelCls}>AWS Access Key ID *</label>
+                            <input
+                              type="text"
+                              value={inlineAwsKey}
+                              onChange={(e) => setInlineAwsKey(e.target.value)}
+                              placeholder="AKIAIOSFODNN7EXAMPLE"
+                              className={monoInputCls}
+                            />
+                          </div>
+                          <div>
+                            <label className={labelCls}>AWS Secret Access Key *</label>
+                            <div className="relative">
+                              <input
+                                type={showInlineAwsSecret ? 'text' : 'password'}
+                                value={inlineAwsSecret}
+                                onChange={(e) => setInlineAwsSecret(e.target.value)}
+                                placeholder="wJalrXUtnFEMI/K7MDENG/..."
+                                className={`${monoInputCls} pr-8`}
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setShowInlineAwsSecret((v) => !v)}
+                                className="absolute right-2 top-1/2 -translate-y-1/2 text-[#8C96AA] hover:text-white cursor-pointer"
+                              >
+                                {showInlineAwsSecret ? (
+                                  <EyeOff className="w-3.5 h-3.5" />
+                                ) : (
+                                  <Eye className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] text-[#8C96AA]">
+                            Installs <span className="font-mono text-[#C8D0E0]">aws-credentials</span> plugin if missing &amp; saves{' '}
+                            <span className="font-mono text-amber-300">{c.awsCredentialsId?.trim() || 'aws-prod-credentials'}</span>
+                          </span>
+                          <button
+                            type="button"
+                            disabled={syncingAwsCreds}
+                            onClick={async () => {
+                              const credId = (c.awsCredentialsId || '').trim() || 'aws-prod-credentials';
+                              const reg = (c.cfnRegion || c.awsRegion || 'us-east-1').trim() || 'us-east-1';
+                              if (!inlineAwsKey.trim() || !inlineAwsSecret.trim()) {
+                                setError('Enter both AWS Access Key ID and Secret Access Key to sync.');
+                                return;
+                              }
+                              setError('');
+                              setSyncingAwsCreds(true);
+                              try {
+                                const res = await apiRequest<{
+                                  credentials_id: string;
+                                  credential_reference: string;
+                                  jenkins_synced: boolean;
+                                  message: string;
+                                }>('/api/credentials/aws', {
+                                  method: 'POST',
+                                  body: JSON.stringify({
+                                    credentials_id: credId,
+                                    access_key_id: inlineAwsKey.trim(),
+                                    secret_access_key: inlineAwsSecret.trim(),
+                                    region: reg,
+                                    description: `AWS IAM credentials (${credId})`,
+                                    sync_to_jenkins: true,
+                                  }),
+                                });
+                                const now = new Date().toISOString();
+                                const secId = `${slugifyIdentifier(credId)}_aws_secret`;
+                                const connId = slugifyIdentifier(`${credId}_conn`);
+                                const secItem: SecretItem = {
+                                  id: `sec_${Date.now().toString(36)}`,
+                                  name: `${credId} AWS Credentials`,
+                                  identifier: secId,
+                                  type: 'Text',
+                                  description: `Encrypted AWS IAM Access Key bound to Jenkins "${res.credentials_id}" (${reg}).`,
+                                  scope: 'Project',
+                                  maskedPreview: `AKIA••••••••${inlineAwsKey.trim().slice(-4)} / ••••••••••••••••`,
+                                  referencedByCount: 1,
+                                  allowedPipelines: [],
+                                  createdAt: now,
+                                  updatedAt: now,
+                                  createdBy: user?.username || 'admin',
+                                };
+                                upsertSecret(secItem);
+                                const connObj: Connector = {
+                                  id: `conn_${Date.now().toString(36)}`,
+                                  name: `${credId} (AWS)`,
+                                  identifier: connId,
+                                  type: 'AWS',
+                                  description: `AWS Access Key bound in Jenkins as "${res.credentials_id}" (${reg}).`,
+                                  status: 'Connected',
+                                  lastTestedAt: now,
+                                  config: {
+                                    authMethod: 'AccessKey',
+                                    region: reg,
+                                    jenkinsCredentialsId: res.credentials_id,
+                                    backendSecretRef: res.credential_reference,
+                                  },
+                                  createdAt: now,
+                                };
+                                upsertConnector(connObj);
+                                updateStepCfgBatch({
+                                  awsCredentialsId: res.credentials_id,
+                                  awsConnectorRef: connObj.identifier,
+                                  awsRegion: reg,
+                                  cfnRegion: reg,
+                                });
+                                setSyncedAwsMsg(`Synced '${res.credentials_id}'`);
+                                setInlineAwsSecret('');
+                                setShowAwsSyncForm(false);
+                                addToast({
+                                  type: res.jenkins_synced ? 'success' : 'info',
+                                  title: res.jenkins_synced
+                                    ? 'AWS Credentials Synced in Jenkins'
+                                    : 'AWS Credentials Saved',
+                                  description: res.message,
+                                });
+                              } catch (err: any) {
+                                setError(err?.message || 'Failed to sync AWS credentials to Jenkins.');
+                              } finally {
+                                setSyncingAwsCreds(false);
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-[11px] font-semibold text-white cursor-pointer"
+                          >
+                            {syncingAwsCreds ? 'Syncing...' : 'Sync to Jenkins'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             )}

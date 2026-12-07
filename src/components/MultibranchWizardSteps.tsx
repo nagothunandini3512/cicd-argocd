@@ -25,7 +25,7 @@ import { useApp } from '../context/AppContext';
 import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../services/apiClient';
 import { createId, slugifyIdentifier } from '../utils/formatters';
-import { createDefaultInfrastructureStages } from '../data/stepCatalog';
+import { applyInfraDefaultsToStep, createDefaultInfrastructureStages } from '../data/stepCatalog';
 import {
   createBranchBuildConfigFromDiscovered,
   filterBranchesByPatterns,
@@ -555,6 +555,18 @@ export const MultibranchWizardFlow: React.FC<MultibranchWizardProps> = ({
       };
       const syncedBranchConfigs: Record<string, BranchBuildConfig> = {};
       Object.entries(mbConfig.branchConfigs).forEach(([bName, bCfg]) => {
+        const syncedStages =
+          bCfg.stages.length > 0
+            ? bCfg.stages.map((st) => ({
+                ...st,
+                steps: st.steps.map((step) =>
+                  applyInfraDefaultsToStep(step, nextAws, {
+                    repoUrl: mbConfig.repoUrl,
+                    branch: bName,
+                  })
+                ),
+              }))
+            : bCfg.stages;
         syncedBranchConfigs[bName] = {
           ...bCfg,
           infraProvider: activeInfraProvider,
@@ -563,6 +575,7 @@ export const MultibranchWizardFlow: React.FC<MultibranchWizardProps> = ({
           awsCredentialsId: nextAws.awsCredentialsId,
           ...(nextAws.awsSecretRef ? { awsSecretRef: nextAws.awsSecretRef } : {}),
           awsRegion: nextAws.awsRegion,
+          stages: syncedStages,
         };
       });
       const nextMbConfig: MultibranchPipelineConfig = {

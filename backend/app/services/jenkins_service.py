@@ -112,10 +112,11 @@ class JenkinsClient:
                 for p in plugins
             )
 
-    def ensure_plugin_installed(self, short_name: str, wait_seconds: int = 45) -> bool:
+    def ensure_plugin_installed(self, short_name: str, wait_seconds: int = 150) -> bool:
         if self.has_plugin(short_name):
             return False
-        with httpx.Client(timeout=settings.EXTERNAL_API_TIMEOUT_SECONDS) as client:
+        timeout = max(30.0, float(settings.EXTERNAL_API_TIMEOUT_SECONDS))
+        with httpx.Client(timeout=timeout) as client:
             crumbs = self._get_crumb_headers(client)
             resp = client.post(
                 f"{self.base_url}/pluginManager/installNecessaryPlugins",
@@ -133,20 +134,49 @@ class JenkinsClient:
             try:
                 if self.has_plugin(short_name):
                     return True
-                if not restarted and attempt >= 4:
-                    with httpx.Client(timeout=settings.EXTERNAL_API_TIMEOUT_SECONDS) as client:
+                if not restarted and attempt >= 3:
+                    with httpx.Client(timeout=timeout) as client:
                         uj = client.get(
                             f"{self.base_url}/updateCenter/api/json",
-                            params={"tree": "jobs[name,type,status[success]]"},
+                            params={"tree": "jobs[name,type,status[success,type]],restartRequiredForCompletion"},
                             auth=self.auth,
                         )
                         if uj.status_code == 200:
-                            jobs = (uj.json() or {}).get("jobs") or []
-                            needs_restart = any(
-                                short_name in str(j.get("name") or "")
-                                and isinstance(j.get("status"), dict)
-                                and j["status"].get("success") is True
-                                for j in jobs
+                            uj_data = uj.json() or {}
+                            jobs = uj_data.get("jobs") or []
+                            install_jobs = [
+                                j for j in jobs
+                                if "install" in str(j.get("type") or "").lower()
+                            ]
+                            failed_job = next(
+                                (
+                                    j for j in install_jobs
+                                    if isinstance(j.get("status"), dict) and j["status"].get("success") is False
+                                ),
+                                None,
+                            )
+                            if failed_job:
+                                raise HTTPException(
+                                    status_code=status.HTTP_502_BAD_GATEWAY,
+                                    detail=f"Jenkins failed to download plugin '{short_name}' ({failed_job.get('name') or 'InstallationJob'}).",
+                                )
+                            still_downloading = any(
+                                (
+                                    not isinstance(j.get("status"), dict)
+                                    or j["status"].get("success") is None
+                                    or any(
+                                        k in str(j["status"].get("type") or "").lower()
+                                        for k in ("pending", "installing")
+                                    )
+                                )
+                                for j in install_jobs
+                            )
+                            any_succeeded = any(
+                                isinstance(j.get("status"), dict) and j["status"].get("success") is True
+                                for j in install_jobs
+                            )
+                            needs_restart = bool(uj_data.get("restartRequiredForCompletion")) or (
+                                not still_downloading and any_succeeded
                             )
                             if needs_restart:
                                 restarted = True
@@ -156,6 +186,8 @@ class JenkinsClient:
                                     auth=self.auth,
                                     headers=rc,
                                 )
+            except HTTPException:
+                raise
             except Exception:
                 pass
 
@@ -194,38 +226,42 @@ class JenkinsClient:
             f"  <description>{xml_escape(desc)}</description>\n"
             f"  <accessKey>{xml_escape(access_key)}</accessKey>\n"
             f"  <secretKey>{xml_escape(secret_key)}</secretKey>\n"
+            "  <iamRoleArn></iamRoleArn>\n"
+            "  <iamMfaSerialNumber></iamMfaSerialNumber>\n"
             "</com.cloudbees.jenkins.plugins.awscredentials.AWSCredentialsImpl>"
         )
 
         with httpx.Client(timeout=settings.EXTERNAL_API_TIMEOUT_SECONDS, follow_redirects=True) as client:
-            crumbs = self._get_crumb_headers(client)
             if client.get(check_url, auth=self.auth).status_code == 200:
+                crumbs = self._get_crumb_headers(client)
                 upd = client.post(
                     f"{self.base_url}/credentials/store/system/domain/_/credential/{encoded_id}/config.xml",
                     auth=self.auth,
-                    headers={**crumbs, "Content-Type": "application/xml; charset=utf-8"},
+                    headers={**crumbs, "Content-Type": "application/xml"},
                     content=xml_body,
                 )
-                if upd.status_code >= 400:
-                    self._raise_error(upd, "update_aws_credential")
-                if client.get(check_url, auth=self.auth).status_code != 200:
-                    raise HTTPException(
-                        status_code=status.HTTP_502_BAD_GATEWAY,
-                        detail=f"Jenkins updated AWS credential '{credential_id}' but failed verification check.",
-                    )
-                return {"action": "updated", "plugin_newly_installed": plugin_newly_installed}
+                if upd.status_code < 400 and client.get(check_url, auth=self.auth).status_code == 200:
+                    return {"action": "updated", "plugin_newly_installed": plugin_newly_installed}
+                del_crumbs = self._get_crumb_headers(client)
+                client.post(
+                    f"{self.base_url}/credentials/store/system/domain/_/credential/{encoded_id}/doDelete",
+                    auth=self.auth,
+                    headers=del_crumbs,
+                )
 
             # Primary: XML REST API avoids Stapler 302 form-binding silent failures
+            xml_crumbs = self._get_crumb_headers(client)
             xml_resp = client.post(
                 f"{self.base_url}/credentials/store/system/domain/_/createCredentials",
                 auth=self.auth,
-                headers={**crumbs, "Content-Type": "application/xml; charset=utf-8"},
+                headers={**xml_crumbs, "Content-Type": "application/xml"},
                 content=xml_body,
             )
             if xml_resp.status_code < 400 and client.get(check_url, auth=self.auth).status_code == 200:
                 return {"action": "created", "plugin_newly_installed": plugin_newly_installed}
 
             # Fallback: Stapler JSON form with both stapler-class and $class
+            form_crumbs = self._get_crumb_headers(client)
             payload = {
                 "": "0",
                 "credentials": {
@@ -243,7 +279,7 @@ class JenkinsClient:
             form_resp = client.post(
                 f"{self.base_url}/credentials/store/system/domain/_/createCredentials",
                 auth=self.auth,
-                headers=crumbs,
+                headers=form_crumbs,
                 data={"json": json.dumps(payload)},
             )
             if client.get(check_url, auth=self.auth).status_code == 200:

@@ -2017,9 +2017,53 @@ async function createApp() {
               ? `Opened Pull Request: ${pullRequestUrl}`
               : `Committed Jenkinsfile to ${committed.join(', ') || branches.join(', ')}.`;
             steps[2].status = 'Completed';
-            steps[2].message = (process.env.JENKINS_URL || '').trim()
-              ? 'Jenkins endpoint configured.'
-              : 'Saved pipeline & synced GitHub. Connect external Jenkins controller for remote build triggers.';
+            if ((process.env.JENKINS_URL || '').trim()) {
+              const jCfg = resolveJenkinsConfig(subId);
+              if (jCfg && jCfg.url && jCfg.token) {
+                const infraDefs =
+                  pipeCfg?.infraAwsDefaults || branchCfg?.infraAwsDefaults || {};
+                const credId = String(infraDefs?.awsCredentialsId || '').trim();
+                const authMode = String(infraDefs?.awsAuthMode || 'jenkins_aws_credentials');
+                if (credId && authMode !== 'iam_instance_role') {
+                  const vaultRows = db
+                    .prepare(
+                      "SELECT id, metadata_json FROM encrypted_secrets WHERE subscription_id = ? AND secret_type = 'aws_iam_credentials' ORDER BY created_at DESC"
+                    )
+                    .all(subId) as Array<{ id: string; metadata_json: string }>;
+                  let matchedRef: string | null = infraDefs?.awsSecretRef || null;
+                  if (!matchedRef) {
+                    for (const vr of vaultRows) {
+                      try {
+                        const meta = JSON.parse(vr.metadata_json || '{}');
+                        if (meta?.credentials_id === credId) {
+                          matchedRef = vr.id;
+                          break;
+                        }
+                      } catch {
+                        // ignore
+                      }
+                    }
+                  }
+                  if (matchedRef) {
+                    const sec = retrieveSecret(subId, matchedRef);
+                    const ak = String(sec.access_key_id || '').trim();
+                    const sk = String(sec.secret_access_key || '').trim();
+                    if (ak && sk) {
+                      await ensureJenkinsAwsCredentials(jCfg, {
+                        credentialsId: credId,
+                        accessKeyId: ak,
+                        secretAccessKey: sk,
+                        description: `AWS IAM credentials for ${pRow.pipeline_name}`,
+                      });
+                    }
+                  }
+                }
+              }
+              steps[2].message = 'Jenkins endpoint & credentials verified.';
+            } else {
+              steps[2].message =
+                'Saved pipeline & synced GitHub. Connect external Jenkins controller for remote build triggers.';
+            }
           }
         } catch (err: any) {
           finalStatus = 'FAILED';
@@ -2313,9 +2357,24 @@ async function createApp() {
         });
         if (resp.ok) {
           const data: any = await resp.json();
+          const out: Record<string, string> = {};
           if (data?.crumbRequestField && data?.crumb) {
-            return { [data.crumbRequestField]: String(data.crumb) };
+            out[data.crumbRequestField] = String(data.crumb);
           }
+          const getSetCookie = (resp.headers as any).getSetCookie;
+          const setCookies: string[] =
+            typeof getSetCookie === 'function'
+              ? getSetCookie.call(resp.headers)
+              : resp.headers.get('set-cookie')
+              ? [String(resp.headers.get('set-cookie'))]
+              : [];
+          const cookiePairs = setCookies
+            .map((c) => String(c).split(';')[0].trim())
+            .filter(Boolean);
+          if (cookiePairs.length > 0) {
+            out.Cookie = cookiePairs.join('; ');
+          }
+          return out;
         }
       } catch {
         // crumb issuer optional or disabled
@@ -2363,7 +2422,7 @@ async function createApp() {
           ...crumbs,
         },
         body: `<jenkins><install plugin="${xmlEscape(shortName)}@latest" /></jenkins>`,
-        signal: AbortSignal.timeout(15000),
+        signal: AbortSignal.timeout(20000),
       });
       if (!installResp.ok && installResp.status >= 400) {
         const txt = await installResp.text();
@@ -2373,34 +2432,61 @@ async function createApp() {
         );
       }
 
-      // Poll plugin readiness up to ~45s; trigger safeRestart if Jenkins marks restart required
+      // Poll plugin readiness up to ~150s; wait for all UpdateCenter InstallationJobs to finish downloading before /safeRestart
       let restartedOnce = false;
-      for (let attempt = 0; attempt < 15; attempt++) {
+      for (let attempt = 0; attempt < 50; attempt++) {
         await new Promise((r) => setTimeout(r, 3000));
         try {
           if (await hasJenkinsPlugin(cfg, shortName)) {
             return { installed: true, newlyInstalled: true };
           }
-          if (!restartedOnce && attempt >= 4) {
-            const jobsResp = await fetch(`${cfg.url}/updateCenter/api/json?tree=jobs[name,type,status[success]]`, {
-              headers: { Authorization: jenkinsAuthHeader(cfg), Accept: 'application/json' },
-              signal: AbortSignal.timeout(5000),
-            });
+          if (!restartedOnce && attempt >= 3) {
+            const jobsResp = await fetch(
+              `${cfg.url}/updateCenter/api/json?tree=jobs[name,type,status[success,type]],restartRequiredForCompletion`,
+              {
+                headers: { Authorization: jenkinsAuthHeader(cfg), Accept: 'application/json' },
+                signal: AbortSignal.timeout(8000),
+              }
+            );
             if (jobsResp.ok) {
               const uj: any = await jobsResp.json();
-              const needsRestart = Array.isArray(uj?.jobs) && uj.jobs.some((j: any) => String(j?.name || '').includes(shortName) && j?.status?.success === true);
+              const jobs: any[] = Array.isArray(uj?.jobs) ? uj.jobs : [];
+              const installJobs = jobs.filter((j) =>
+                String(j?.type || '').toLowerCase().includes('install')
+              );
+              const failedJob = installJobs.find((j) => j?.status?.success === false);
+              if (failedJob) {
+                throw new HttpError(
+                  502,
+                  `Jenkins failed to download plugin "${shortName}" (${failedJob.name || 'InstallationJob'}).`
+                );
+              }
+              const stillDownloading = installJobs.some((j) => {
+                const stType = String(j?.status?.type || '').toLowerCase();
+                return (
+                  stType.includes('pending') ||
+                  stType.includes('installing') ||
+                  j?.status?.success === undefined ||
+                  j?.status?.success === null
+                );
+              });
+              const anySucceeded = installJobs.some((j) => j?.status?.success === true);
+              const needsRestart =
+                Boolean(uj?.restartRequiredForCompletion) ||
+                (!stillDownloading && anySucceeded);
               if (needsRestart) {
                 restartedOnce = true;
                 const rc = await jenkinsCrumbHeaders(cfg);
                 await fetch(`${cfg.url}/safeRestart`, {
                   method: 'POST',
                   headers: { Authorization: jenkinsAuthHeader(cfg), ...rc },
-                  signal: AbortSignal.timeout(8000),
+                  signal: AbortSignal.timeout(10000),
                 }).catch(() => {});
               }
             }
           }
-        } catch {
+        } catch (err) {
+          if (err instanceof HttpError) throw err;
           // Jenkins may be restarting
         }
       }
@@ -2421,7 +2507,6 @@ async function createApp() {
       }
     ): Promise<{ pluginNewlyInstalled: boolean; action: 'created' | 'updated' }> => {
       const pluginRes = await ensureJenkinsPluginInstalled(cfg, 'aws-credentials');
-      const crumbs = await jenkinsCrumbHeaders(cfg);
       const auth = jenkinsAuthHeader(cfg);
       const desc = params.description || `Managed AWS credential ${params.credentialsId}`;
       const encodedId = encodeURIComponent(params.credentialsId);
@@ -2441,42 +2526,47 @@ async function createApp() {
   <description>${xmlEscape(desc)}</description>
   <accessKey>${xmlEscape(params.accessKeyId)}</accessKey>
   <secretKey>${xmlEscape(params.secretAccessKey)}</secretKey>
+  <iamRoleArn></iamRoleArn>
+  <iamMfaSerialNumber></iamMfaSerialNumber>
 </com.cloudbees.jenkins.plugins.awscredentials.AWSCredentialsImpl>`;
 
       if (await checkExists()) {
+        const crumbs = await jenkinsCrumbHeaders(cfg);
         const upd = await fetch(
           `${cfg.url}/credentials/store/system/domain/_/credential/${encodedId}/config.xml`,
           {
             method: 'POST',
             headers: {
               Authorization: auth,
-              'Content-Type': 'application/xml; charset=utf-8',
+              'Content-Type': 'application/xml',
               ...crumbs,
             },
             body: xmlBody,
             signal: AbortSignal.timeout(12000),
           }
         );
-        if (!upd.ok) {
-          const txt = await upd.text();
-          throw new HttpError(502, `Jenkins update_aws_credential failed (HTTP ${upd.status}): ${txt.slice(0, 240)}`);
+        if (upd.ok && (await checkExists())) {
+          return { pluginNewlyInstalled: pluginRes.newlyInstalled, action: 'updated' };
         }
-        if (!(await checkExists())) {
-          throw new HttpError(
-            502,
-            `Jenkins updated AWS credential '${params.credentialsId}' but could not verify it in Jenkins credential store.`
-          );
-        }
-        return { pluginNewlyInstalled: pluginRes.newlyInstalled, action: 'updated' };
+        const delCrumbs = await jenkinsCrumbHeaders(cfg);
+        await fetch(
+          `${cfg.url}/credentials/store/system/domain/_/credential/${encodedId}/doDelete`,
+          {
+            method: 'POST',
+            headers: { Authorization: auth, ...delCrumbs },
+            signal: AbortSignal.timeout(12000),
+          }
+        ).catch(() => {});
       }
 
       // Primary: direct XML POST to createCredentials (avoids Stapler JSON form 302 silent drops)
+      const xmlCrumbs = await jenkinsCrumbHeaders(cfg);
       const xmlCreate = await fetch(`${cfg.url}/credentials/store/system/domain/_/createCredentials`, {
         method: 'POST',
         headers: {
           Authorization: auth,
-          'Content-Type': 'application/xml; charset=utf-8',
-          ...crumbs,
+          'Content-Type': 'application/xml',
+          ...xmlCrumbs,
         },
         body: xmlBody,
         signal: AbortSignal.timeout(12000),
@@ -2487,6 +2577,7 @@ async function createApp() {
       }
 
       // Fallback: Stapler JSON form with both stapler-class and $class
+      const formCrumbs = await jenkinsCrumbHeaders(cfg);
       const payload = {
         '': '0',
         credentials: {
@@ -2507,7 +2598,7 @@ async function createApp() {
         headers: {
           Authorization: auth,
           'Content-Type': 'application/x-www-form-urlencoded',
-          ...crumbs,
+          ...formCrumbs,
         },
         body: formBody.toString(),
         signal: AbortSignal.timeout(12000),

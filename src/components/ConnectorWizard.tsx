@@ -331,10 +331,10 @@ export const ConnectorWizard: React.FC<ConnectorWizardProps> = ({
                       <div>
                         <label className="block text-xs font-medium text-[#C8D0E0] mb-1">Access Key ID</label>
                         <input
-                          type="password"
+                          type="text"
                           value={config.accessKeyId || ''}
                           onChange={(e) => updateField('accessKeyId', e.target.value)}
-                          placeholder="AKIA••••••••"
+                          placeholder="AKIAIOSFODNN7EXAMPLE"
                           className="w-full px-3 py-2 rounded-md bg-[#0B0D12] border border-[#283044] text-xs text-white font-mono"
                         />
                       </div>
