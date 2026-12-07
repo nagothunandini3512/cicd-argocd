@@ -421,21 +421,91 @@ def execute_pipeline_creation(db: Session, task_id: str) -> None:
         pipe_cfg = pipeline.pipeline_configuration or {}
         infra_defs = pipe_cfg.get("infraAwsDefaults") or (branch_cfg.get("infraAwsDefaults") if isinstance(branch_cfg, dict) else {}) or {}
         aws_secret_ref = infra_defs.get("awsSecretRef")
-        aws_cred_id = infra_defs.get("awsCredentialsId")
-        aws_auth_mode = infra_defs.get("awsAuthMode") or "jenkins_aws_credentials"
+        aws_auth_mode_default = infra_defs.get("awsAuthMode") or "jenkins_aws_credentials"
         cred_summary = f"Credential '{jenkins_cred_id}' synced"
-        if aws_auth_mode != "iam_instance_role" and aws_secret_ref and aws_cred_id:
-            aws_sec = retrieve_secret(db, sub.id, aws_secret_ref)
-            ak = (aws_sec.get("access_key_id") or "").strip()
-            sk = (aws_sec.get("secret_access_key") or "").strip()
-            if ak and sk:
-                jenkins_client.ensure_aws_credentials(
-                    credential_id=aws_cred_id,
-                    access_key=ak,
-                    secret_key=sk,
-                    description=f"AWS IAM credentials for {pipeline.pipeline_name}",
+
+        required_aws_cred_ids: List[str] = []
+        if aws_auth_mode_default != "iam_instance_role" and infra_defs.get("awsCredentialsId"):
+            cid = str(infra_defs.get("awsCredentialsId")).strip()
+            if cid and cid not in required_aws_cred_ids:
+                required_aws_cred_ids.append(cid)
+
+        step_containers = [pipe_cfg.get("stages") or []]
+        if isinstance(branch_cfg, dict):
+            for _bname, _bval in (branch_cfg.get("branchConfigs") or {}).items():
+                if isinstance(_bval, dict):
+                    step_containers.append(_bval.get("stages") or [])
+        for st_list in step_containers:
+            for st_obj in st_list:
+                for st_step in (st_obj.get("steps") or []):
+                    if st_step.get("enabled") is False:
+                        continue
+                    stype = st_step.get("type") or ""
+                    if stype in (
+                        "TerraformInit", "TerraformPlan", "TerraformApply", "TerraformDestroy",
+                        "CloudFormationValidate", "CloudFormationPackage", "CloudFormationChangeSet",
+                        "CloudFormationDeploy", "CloudFormationDelete",
+                    ):
+                        sc = st_step.get("config") or {}
+                        smode = sc.get("awsAuthMode") or aws_auth_mode_default
+                        if smode == "iam_instance_role":
+                            continue
+                        scred = str(sc.get("awsCredentialsId") or infra_defs.get("awsCredentialsId") or "").strip()
+                        scred = scred.replace('<+secrets.getValue("', "").replace('")>', "").strip()
+                        if scred and scred not in required_aws_cred_ids:
+                            required_aws_cred_ids.append(scred)
+
+        vault_aws_rows = (
+            db.query(EncryptedSecret)
+            .filter(
+                EncryptedSecret.subscription_id == sub.id,
+                EncryptedSecret.secret_type == "aws_iam_credentials",
+            )
+            .order_by(EncryptedSecret.updated_at.desc())
+            .all()
+        )
+        for aws_cred_id in required_aws_cred_ids:
+            resolved_ref = (
+                aws_secret_ref
+                if aws_secret_ref and aws_cred_id == str(infra_defs.get("awsCredentialsId") or "").strip()
+                else None
+            )
+            if not resolved_ref:
+                for vrow in vault_aws_rows:
+                    if (vrow.metadata_json or {}).get("credentials_id") == aws_cred_id:
+                        resolved_ref = vrow.credential_reference
+                        break
+            synced_from_vault = False
+            if resolved_ref:
+                try:
+                    aws_sec = retrieve_secret(db, sub.id, resolved_ref)
+                    ak = (aws_sec.get("access_key_id") or "").strip()
+                    sk = (aws_sec.get("secret_access_key") or "").strip()
+                    if ak and sk:
+                        jenkins_client.ensure_aws_credentials(
+                            credential_id=aws_cred_id,
+                            access_key=ak,
+                            secret_key=sk,
+                            description=f"AWS IAM credentials for {pipeline.pipeline_name}",
+                        )
+                        cred_summary += f" + AWS credential '{aws_cred_id}' synced"
+                        synced_from_vault = True
+                except HTTPException:
+                    raise
+                except Exception as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail=f"Failed to sync AWS credential '{aws_cred_id}' from vault to Jenkins: {exc}",
+                    )
+            if not synced_from_vault and not jenkins_client.credential_exists(aws_cred_id):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"AWS credential '{aws_cred_id}' was not found in Jenkins or Encrypted Vault. "
+                        "Open a Terraform/CloudFormation step in Pipeline Studio and click 'Create / Update AWS Access Keys in Jenkins' "
+                        "(or configure an AWS Connector) before pushing."
+                    ),
                 )
-                cred_summary += f" + AWS credential '{aws_cred_id}' synced"
         _update_step(db, task, "configuring_credentials", "COMPLETED", cred_summary)
 
         # 7. Create/Update Jenkins job

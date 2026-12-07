@@ -167,6 +167,15 @@ class JenkinsClient:
             ),
         )
 
+    def credential_exists(self, credential_id: str) -> bool:
+        encoded_id = quote(credential_id, safe="")
+        with httpx.Client(timeout=settings.EXTERNAL_API_TIMEOUT_SECONDS) as client:
+            resp = client.get(
+                f"{self.base_url}/credentials/store/system/domain/_/credential/{encoded_id}/api/json",
+                auth=self.auth,
+            )
+            return resp.status_code == 200
+
     def ensure_aws_credentials(
         self,
         credential_id: str,
@@ -176,52 +185,78 @@ class JenkinsClient:
     ) -> Dict[str, Any]:
         plugin_newly_installed = self.ensure_plugin_installed("aws-credentials")
         desc = description or f"Managed AWS credential {credential_id}"
-        payload = {
-            "": "0",
-            "credentials": {
-                "scope": "GLOBAL",
-                "id": credential_id,
-                "accessKey": access_key,
-                "secretKey": secret_key,
-                "description": desc,
-                "iamRoleArn": "",
-                "iamMfaSerialNumber": "",
-                "$class": "com.cloudbees.jenkins.plugins.awscredentials.AWSCredentialsImpl",
-            },
-        }
-        with httpx.Client(timeout=settings.EXTERNAL_API_TIMEOUT_SECONDS) as client:
+        encoded_id = quote(credential_id, safe="")
+        check_url = f"{self.base_url}/credentials/store/system/domain/_/credential/{encoded_id}/api/json"
+        xml_body = (
+            "<com.cloudbees.jenkins.plugins.awscredentials.AWSCredentialsImpl>\n"
+            "  <scope>GLOBAL</scope>\n"
+            f"  <id>{xml_escape(credential_id)}</id>\n"
+            f"  <description>{xml_escape(desc)}</description>\n"
+            f"  <accessKey>{xml_escape(access_key)}</accessKey>\n"
+            f"  <secretKey>{xml_escape(secret_key)}</secretKey>\n"
+            "</com.cloudbees.jenkins.plugins.awscredentials.AWSCredentialsImpl>"
+        )
+
+        with httpx.Client(timeout=settings.EXTERNAL_API_TIMEOUT_SECONDS, follow_redirects=True) as client:
             crumbs = self._get_crumb_headers(client)
-            encoded_id = quote(credential_id, safe="")
-            check = client.get(
-                f"{self.base_url}/credentials/store/system/domain/_/credential/{encoded_id}/api/json",
-                auth=self.auth,
-            )
-            if check.status_code == 200:
+            if client.get(check_url, auth=self.auth).status_code == 200:
                 upd = client.post(
                     f"{self.base_url}/credentials/store/system/domain/_/credential/{encoded_id}/config.xml",
                     auth=self.auth,
                     headers={**crumbs, "Content-Type": "application/xml; charset=utf-8"},
-                    content=f"""<com.cloudbees.jenkins.plugins.awscredentials.AWSCredentialsImpl>
-  <scope>GLOBAL</scope>
-  <id>{xml_escape(credential_id)}</id>
-  <description>{xml_escape(desc)}</description>
-  <accessKey>{xml_escape(access_key)}</accessKey>
-  <secretKey>{xml_escape(secret_key)}</secretKey>
-</com.cloudbees.plugins.awscredentials.AWSCredentialsImpl>""",
+                    content=xml_body,
                 )
                 if upd.status_code >= 400:
                     self._raise_error(upd, "update_aws_credential")
+                if client.get(check_url, auth=self.auth).status_code != 200:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail=f"Jenkins updated AWS credential '{credential_id}' but failed verification check.",
+                    )
                 return {"action": "updated", "plugin_newly_installed": plugin_newly_installed}
 
-            resp = client.post(
+            # Primary: XML REST API avoids Stapler 302 form-binding silent failures
+            xml_resp = client.post(
+                f"{self.base_url}/credentials/store/system/domain/_/createCredentials",
+                auth=self.auth,
+                headers={**crumbs, "Content-Type": "application/xml; charset=utf-8"},
+                content=xml_body,
+            )
+            if xml_resp.status_code < 400 and client.get(check_url, auth=self.auth).status_code == 200:
+                return {"action": "created", "plugin_newly_installed": plugin_newly_installed}
+
+            # Fallback: Stapler JSON form with both stapler-class and $class
+            payload = {
+                "": "0",
+                "credentials": {
+                    "scope": "GLOBAL",
+                    "id": credential_id,
+                    "accessKey": access_key,
+                    "secretKey": secret_key,
+                    "description": desc,
+                    "iamRoleArn": "",
+                    "iamMfaSerialNumber": "",
+                    "stapler-class": "com.cloudbees.jenkins.plugins.awscredentials.AWSCredentialsImpl",
+                    "$class": "com.cloudbees.jenkins.plugins.awscredentials.AWSCredentialsImpl",
+                },
+            }
+            form_resp = client.post(
                 f"{self.base_url}/credentials/store/system/domain/_/createCredentials",
                 auth=self.auth,
                 headers=crumbs,
                 data={"json": json.dumps(payload)},
             )
-            if resp.status_code >= 400:
-                self._raise_error(resp, "create_aws_credential")
-            return {"action": "created", "plugin_newly_installed": plugin_newly_installed}
+            if client.get(check_url, auth=self.auth).status_code == 200:
+                return {"action": "created", "plugin_newly_installed": plugin_newly_installed}
+
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=(
+                    f"Jenkins did not persist AWS credential '{credential_id}' "
+                    f"(XML HTTP {xml_resp.status_code}, Form HTTP {form_resp.status_code}). "
+                    "Ensure the aws-credentials plugin is active and retry."
+                ),
+            )
 
     def job_exists(self, job_name: str) -> bool:
         with httpx.Client(timeout=settings.EXTERNAL_API_TIMEOUT_SECONDS) as client:

@@ -2426,19 +2426,24 @@ async function createApp() {
       const desc = params.description || `Managed AWS credential ${params.credentialsId}`;
       const encodedId = encodeURIComponent(params.credentialsId);
 
-      const check = await fetch(
-        `${cfg.url}/credentials/store/system/domain/_/credential/${encodedId}/api/json`,
-        { headers: { Authorization: auth }, signal: AbortSignal.timeout(10000) }
-      );
+      const checkUrl = `${cfg.url}/credentials/store/system/domain/_/credential/${encodedId}/api/json`;
+      const checkExists = async (): Promise<boolean> => {
+        const r = await fetch(checkUrl, {
+          headers: { Authorization: auth, Accept: 'application/json' },
+          signal: AbortSignal.timeout(10000),
+        });
+        return r.status === 200;
+      };
 
-      if (check.status === 200) {
-        const xmlBody = `<com.cloudbees.jenkins.plugins.awscredentials.AWSCredentialsImpl>
+      const xmlBody = `<com.cloudbees.jenkins.plugins.awscredentials.AWSCredentialsImpl>
   <scope>GLOBAL</scope>
   <id>${xmlEscape(params.credentialsId)}</id>
   <description>${xmlEscape(desc)}</description>
   <accessKey>${xmlEscape(params.accessKeyId)}</accessKey>
   <secretKey>${xmlEscape(params.secretAccessKey)}</secretKey>
 </com.cloudbees.jenkins.plugins.awscredentials.AWSCredentialsImpl>`;
+
+      if (await checkExists()) {
         const upd = await fetch(
           `${cfg.url}/credentials/store/system/domain/_/credential/${encodedId}/config.xml`,
           {
@@ -2456,9 +2461,32 @@ async function createApp() {
           const txt = await upd.text();
           throw new HttpError(502, `Jenkins update_aws_credential failed (HTTP ${upd.status}): ${txt.slice(0, 240)}`);
         }
+        if (!(await checkExists())) {
+          throw new HttpError(
+            502,
+            `Jenkins updated AWS credential '${params.credentialsId}' but could not verify it in Jenkins credential store.`
+          );
+        }
         return { pluginNewlyInstalled: pluginRes.newlyInstalled, action: 'updated' };
       }
 
+      // Primary: direct XML POST to createCredentials (avoids Stapler JSON form 302 silent drops)
+      const xmlCreate = await fetch(`${cfg.url}/credentials/store/system/domain/_/createCredentials`, {
+        method: 'POST',
+        headers: {
+          Authorization: auth,
+          'Content-Type': 'application/xml; charset=utf-8',
+          ...crumbs,
+        },
+        body: xmlBody,
+        signal: AbortSignal.timeout(12000),
+      });
+
+      if (xmlCreate.ok && (await checkExists())) {
+        return { pluginNewlyInstalled: pluginRes.newlyInstalled, action: 'created' };
+      }
+
+      // Fallback: Stapler JSON form with both stapler-class and $class
       const payload = {
         '': '0',
         credentials: {
@@ -2469,6 +2497,7 @@ async function createApp() {
           description: desc,
           iamRoleArn: '',
           iamMfaSerialNumber: '',
+          'stapler-class': 'com.cloudbees.jenkins.plugins.awscredentials.AWSCredentialsImpl',
           '$class': 'com.cloudbees.jenkins.plugins.awscredentials.AWSCredentialsImpl',
         },
       };
@@ -2483,11 +2512,16 @@ async function createApp() {
         body: formBody.toString(),
         signal: AbortSignal.timeout(12000),
       });
-      if (!resp.ok) {
-        const txt = await resp.text();
-        throw new HttpError(502, `Jenkins create_aws_credential failed (HTTP ${resp.status}): ${txt.slice(0, 240)}`);
+
+      if (await checkExists()) {
+        return { pluginNewlyInstalled: pluginRes.newlyInstalled, action: 'created' };
       }
-      return { pluginNewlyInstalled: pluginRes.newlyInstalled, action: 'created' };
+
+      const errSnippet = (!xmlCreate.ok ? await xmlCreate.text() : !resp.ok ? await resp.text() : '').slice(0, 240);
+      throw new HttpError(
+        502,
+        `Jenkins did not persist AWS credential '${params.credentialsId}' (XML HTTP ${xmlCreate.status}, Form HTTP ${resp.status}). ${errSnippet}`
+      );
     };
 
     app.post('/api/credentials/aws', requireActiveSubscription, async (req: AuthedRequest, res, next) => {
