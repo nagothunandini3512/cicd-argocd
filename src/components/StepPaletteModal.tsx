@@ -20,13 +20,14 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import { getStepsForStageType, STAGE_METADATA } from '../data/stepCatalog';
-import { ApplicationType, StageType, StepCategory, StepType } from '../types/cicd';
+import { getStageTypesForApplication, getStepsForStageType, STAGE_METADATA } from '../data/stepCatalog';
+import { ApplicationType, InfraProvider, StageType, StepCategory, StepType } from '../types/cicd';
 
 interface StepPaletteModalProps {
   isOpen: boolean;
   stageType: StageType;
   applicationType?: ApplicationType;
+  infraProvider?: InfraProvider;
   isParallel?: boolean;
   onClose: () => void;
   onSelectStep: (type: StepType) => void;
@@ -84,6 +85,7 @@ export const StepPaletteModal: React.FC<StepPaletteModalProps> = ({
   isOpen,
   stageType,
   applicationType,
+  infraProvider = 'Terraform',
   isParallel,
   onClose,
   onSelectStep,
@@ -102,18 +104,26 @@ export const StepPaletteModal: React.FC<StepPaletteModalProps> = ({
 
   if (!isOpen) return null;
 
+  const isTerraformPipeline =
+    applicationType === 'Infrastructure' && infraProvider !== 'CloudFormation';
   const stageMeta = STAGE_METADATA[stageType];
-  const scopedSteps = getStepsForStageType(stageType, applicationType);
+  const scopedSteps = getStepsForStageType(stageType, applicationType, infraProvider);
+  const allStageKeys = isTerraformPipeline
+    ? getStageTypesForApplication('Infrastructure', 'Terraform')
+    : (Object.keys(STAGE_METADATA) as StageType[]);
   const allSteps = Array.from(
     new Map(
-      (Object.keys(STAGE_METADATA) as StageType[])
-        .flatMap((st) => getStepsForStageType(st, applicationType))
+      allStageKeys
+        .flatMap((st) => getStepsForStageType(st, applicationType, infraProvider))
         .map((entry) => [entry.type, entry])
     ).values()
   );
   const stageSteps = showAllLibrary ? allSteps : scopedSteps;
+  const scopedCategories = Array.from(new Set(scopedSteps.map((s) => s.category)));
   const categories = showAllLibrary
     ? Array.from(new Set(allSteps.map((s) => s.category)))
+    : isTerraformPipeline
+    ? scopedCategories
     : stageMeta.categories;
 
   const filtered = stageSteps.filter((entry) => {

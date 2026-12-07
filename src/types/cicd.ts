@@ -15,6 +15,13 @@ export type ApplicationType =
 
 export type InfraProvider = 'Terraform' | 'CloudFormation';
 
+export interface TerraformRuntimeVar {
+  key: string;
+  value: string;
+  isSecret?: boolean;
+  credentialRef?: string;
+}
+
 export interface InfraAwsDefaults {
   awsAuthMode?: 'jenkins_aws_credentials' | 'iam_instance_role';
   awsConnectorRef?: string;
@@ -23,6 +30,10 @@ export interface InfraAwsDefaults {
   workingDirectory?: string;
   varFileMode?: 'none' | 'always' | 'if-available';
   varFile?: string;
+  autoLoadedVarFiles?: string[];
+  selectedVarFiles?: string[];
+  runtimeVars?: TerraformRuntimeVar[];
+  planOutFile?: string;
 }
 
 export type PipelineStoreType = 'Inline' | 'Git';
@@ -115,6 +126,10 @@ export interface BranchBuildConfig {
   awsRegion?: string;
   varFileMode?: 'none' | 'always' | 'if-available';
   varFile?: string;
+  autoLoadedVarFiles?: string[];
+  selectedVarFiles?: string[];
+  runtimeVars?: TerraformRuntimeVar[];
+  planOutFile?: string;
   securityOverride: BranchSecurityOverride;
   artifactPublishing: BranchArtifactPublishConfig;
   stages: PipelineStage[];
@@ -584,6 +599,9 @@ export interface StepConfig {
   backendConfig?: string;
   varFileMode?: 'none' | 'always' | 'if-available';
   varFile?: string;
+  autoLoadedVarFiles?: string[];
+  selectedVarFiles?: string[];
+  runtimeVars?: TerraformRuntimeVar[];
   usePlanFile?: boolean;
   planOutFile?: string;
   autoApprove?: boolean;

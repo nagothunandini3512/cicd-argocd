@@ -590,6 +590,7 @@ export const StageTemplateBuilderPage: React.FC = () => {
       <StepPaletteModal
         isOpen={addStepModal.open}
         applicationType={draft.applicationType}
+        infraProvider={draft.infraProvider || 'Terraform'}
         stageType={stepModalStageType}
         isParallel={Boolean(addStepModal.parallelWithStepId)}
         onClose={() => setAddStepModal({ open: false, stageId: '' })}

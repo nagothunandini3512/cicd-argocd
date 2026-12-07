@@ -1089,6 +1089,10 @@ export const PipelineStudioPage: React.FC = () => {
                           workingDirectory: mergedCfg.workingDirectory,
                           varFileMode: mergedCfg.varFileMode,
                           varFile: mergedCfg.varFile,
+                          autoLoadedVarFiles: mergedCfg.autoLoadedVarFiles,
+                          selectedVarFiles: mergedCfg.selectedVarFiles,
+                          runtimeVars: mergedCfg.runtimeVars,
+                          planOutFile: mergedCfg.planOutFile,
                         },
                         {
                           repoUrl: draft.multibranchConfig?.repoUrl,
@@ -1373,6 +1377,17 @@ export const PipelineStudioPage: React.FC = () => {
                     mode={drawerMode}
                     stage={activeStage}
                     step={activeStep}
+                    pipelineRepoContext={{
+                      repoUrl:
+                        draft.multibranchConfig?.repoUrl ||
+                        draft.singleBranchRepo?.repoUrl ||
+                        draft.gitSource?.repoUrl,
+                      branch: effectivePreviewBranch,
+                      githubConnectionId:
+                        draft.githubConnectionId ||
+                        draft.multibranchConfig?.githubConnectionId ||
+                        draft.singleBranchRepo?.githubConnectionId,
+                    }}
                     onClose={() => {
                       setDrawerMode(null);
                       setSelectedStepId(null);
@@ -2380,6 +2395,7 @@ export const PipelineStudioPage: React.FC = () => {
       <StepPaletteModal
         isOpen={addStepModal.open}
         applicationType={draft.applicationType || 'WebApplication'}
+        infraProvider={draft.infraProvider || draft.multibranchConfig?.infraProvider || 'Terraform'}
         stageType={stepModalStageType}
         isParallel={Boolean(addStepModal.parallelWithStepId)}
         onClose={() => setAddStepModal({ open: false, stageId: '' })}

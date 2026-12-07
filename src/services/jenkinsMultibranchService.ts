@@ -24,6 +24,7 @@ import { createId, slugifyIdentifier } from '../utils/formatters';
 import { generateStepCommandPreview, getInlineCommand } from '../utils/commandGenerator';
 import { instantiateStagesFromTemplateFolder } from '../data/stageTemplates';
 import { applyInfraDefaultsToStep } from '../data/stepCatalog';
+import { buildTerraformPlanCommand } from '../utils/terraformVars';
 
 const JENKINS_CREDENTIAL_ID_ALIASES: Record<string, string> = {
   nexus_publish_pwd: 'nexus-credentials',
@@ -1014,30 +1015,76 @@ function renderStepGroovyLines(
     step.type === 'TerraformDestroy';
 
   const isInfraPipeline = pipeline?.applicationType === 'Infrastructure';
-  const effectiveStep: PipelineStep =
-    isInfraPipeline && branchCfg
-      ? {
-          ...step,
-          config: {
-            ...c,
-            ...(usesChdirFlag && !c.workingDirectory && branchCfg.workingDirectory
-              ? { workingDirectory: branchCfg.workingDirectory }
-              : {}),
-            ...(step.type === 'IaCSecurityScanning' && !c.sourceDirectory && branchCfg.workingDirectory
-              ? { sourceDirectory: branchCfg.workingDirectory }
-              : {}),
-            ...(!c.varFileMode && branchCfg.varFileMode
-              ? { varFileMode: branchCfg.varFileMode }
-              : {}),
-            ...(c.varFile === undefined && branchCfg.varFile !== undefined
-              ? { varFile: branchCfg.varFile }
-              : {}),
-            ...(!c.awsRegion && branchCfg.awsRegion ? { awsRegion: branchCfg.awsRegion } : {}),
-            ...(!c.cfnRegion && branchCfg.awsRegion ? { cfnRegion: branchCfg.awsRegion } : {}),
-          },
-        }
-      : step;
+  const infraDefaults = pipeline?.infraAwsDefaults || mb?.infraAwsDefaults;
+  const effectivePlanOutFile =
+    c.planOutFile || branchCfg?.planOutFile || infraDefaults?.planOutFile || 'tfplan';
+  const effectiveStep: PipelineStep = isInfraPipeline
+    ? {
+        ...step,
+        config: {
+          ...c,
+          ...(usesChdirFlag && !c.workingDirectory && (branchCfg?.workingDirectory || infraDefaults?.workingDirectory)
+            ? { workingDirectory: branchCfg?.workingDirectory || infraDefaults?.workingDirectory }
+            : {}),
+          ...(step.type === 'IaCSecurityScanning' && !c.sourceDirectory && (branchCfg?.workingDirectory || infraDefaults?.workingDirectory)
+            ? { sourceDirectory: branchCfg?.workingDirectory || infraDefaults?.workingDirectory }
+            : {}),
+          ...(step.type === 'TerraformPlan'
+            ? {
+                varFileMode: c.varFileMode || branchCfg?.varFileMode || infraDefaults?.varFileMode,
+                varFile: c.varFile !== undefined ? c.varFile : (branchCfg?.varFile ?? infraDefaults?.varFile),
+                autoLoadedVarFiles:
+                  c.autoLoadedVarFiles !== undefined
+                    ? c.autoLoadedVarFiles
+                    : (branchCfg?.autoLoadedVarFiles ?? infraDefaults?.autoLoadedVarFiles),
+                selectedVarFiles:
+                  c.selectedVarFiles !== undefined
+                    ? c.selectedVarFiles
+                    : (branchCfg?.selectedVarFiles ?? infraDefaults?.selectedVarFiles),
+                runtimeVars:
+                  c.runtimeVars !== undefined
+                    ? c.runtimeVars
+                    : (branchCfg?.runtimeVars ?? infraDefaults?.runtimeVars),
+                planOutFile: effectivePlanOutFile,
+              }
+            : step.type === 'TerraformApply'
+            ? {
+                usePlanFile: true,
+                planOutFile: effectivePlanOutFile,
+              }
+            : {
+                ...(!c.varFileMode && (branchCfg?.varFileMode || infraDefaults?.varFileMode)
+                  ? { varFileMode: branchCfg?.varFileMode || infraDefaults?.varFileMode }
+                  : {}),
+                ...(c.varFile === undefined && (branchCfg?.varFile !== undefined || infraDefaults?.varFile !== undefined)
+                  ? { varFile: branchCfg?.varFile ?? infraDefaults?.varFile }
+                  : {}),
+                ...(c.selectedVarFiles === undefined && (branchCfg?.selectedVarFiles || infraDefaults?.selectedVarFiles)
+                  ? { selectedVarFiles: branchCfg?.selectedVarFiles ?? infraDefaults?.selectedVarFiles }
+                  : {}),
+              }),
+          ...(!c.awsRegion && (branchCfg?.awsRegion || infraDefaults?.awsRegion)
+            ? { awsRegion: branchCfg?.awsRegion || infraDefaults?.awsRegion }
+            : {}),
+          ...(!c.cfnRegion && (branchCfg?.awsRegion || infraDefaults?.awsRegion)
+            ? { cfnRegion: branchCfg?.awsRegion || infraDefaults?.awsRegion }
+            : {}),
+        },
+      }
+    : step;
   const effectivePreview = effectiveStep === step ? preview : generateStepCommandPreview(effectiveStep);
+
+  const planSecretBindings =
+    effectiveStep.type === 'TerraformPlan'
+      ? buildTerraformPlanCommand({
+          workingDirectory: effectiveStep.config.workingDirectory,
+          selectedVarFiles: effectiveStep.config.selectedVarFiles,
+          varFileMode: effectiveStep.config.varFileMode,
+          varFile: effectiveStep.config.varFile,
+          runtimeVars: effectiveStep.config.runtimeVars,
+          planOutFile: effectiveStep.config.planOutFile,
+        }).secretBindings
+      : [];
 
   const dir = usesChdirFlag ? undefined : c.workingDirectory;
   const fullScriptOrCmd =
@@ -1048,11 +1095,14 @@ function renderStepGroovyLines(
     c.script?.trim()
       ? c.script.trim()
       : effectivePreview.command;
-  const cmdLine = fullScriptOrCmd.includes('\n')
-    ? `sh '''\n${fullScriptOrCmd}\n'''`
-    : /\$\{[A-Za-z0-9_.]+\}/.test(fullScriptOrCmd)
-    ? `sh "${fullScriptOrCmd.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\$(?!\{[A-Za-z0-9_.]+\})/g, '\\$')}"`
-    : `sh '${escapeGroovySingle(fullScriptOrCmd)}'`;
+  const cmdLine =
+    planSecretBindings.length > 0
+      ? `sh '''\n  set +x\n  ${escapeGroovySingle(fullScriptOrCmd)}\n'''`
+      : fullScriptOrCmd.includes('\n')
+      ? `sh '''\n${fullScriptOrCmd}\n'''`
+      : /\$\{[A-Za-z0-9_.]+\}/.test(fullScriptOrCmd)
+      ? `sh "${fullScriptOrCmd.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\$(?!\{[A-Za-z0-9_.]+\})/g, '\\$')}"`
+      : `sh '${escapeGroovySingle(fullScriptOrCmd)}'`;
 
   const requiresAwsCreds =
     step.type === 'TerraformInit' ||
@@ -1070,8 +1120,9 @@ function renderStepGroovyLines(
       ? [`dir('${escapeGroovySingle(dir)}') {`, `  ${cmdLine}`, '}']
       : [cmdLine];
 
+  const credentialBindings: string[] = [];
+
   if (requiresAwsCreds) {
-    const infraDefaults = pipeline?.infraAwsDefaults || mb?.infraAwsDefaults;
     const awsAuthMode =
       c.awsAuthMode || branchCfg?.awsAuthMode || infraDefaults?.awsAuthMode || 'jenkins_aws_credentials';
     const rawCred =
@@ -1108,12 +1159,26 @@ function renderStepGroovyLines(
         pipelineCredId && awsCredId === pipelineCredId
           ? `"${'${AWS_CREDENTIALS_ID}'}"`
           : `'${escapeGroovySingle(awsCredId)}'`;
-      wrappedLines = [
-        `withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: ${credExpr}, accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY']]) {`,
-        ...wrappedLines.map((l) => `  ${l}`),
-        '}',
-      ];
+      credentialBindings.push(
+        `[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: ${credExpr}, accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY']`
+      );
     }
+  }
+
+  for (const sb of planSecretBindings) {
+    const normCredId = normalizeJenkinsCredentialId(sb.credentialId);
+    if (!normCredId) continue;
+    credentialBindings.push(
+      `string(credentialsId: '${escapeGroovySingle(normCredId)}', variable: 'TF_VAR_${escapeGroovySingle(sb.key)}')`
+    );
+  }
+
+  if (credentialBindings.length > 0) {
+    wrappedLines = [
+      `withCredentials([${credentialBindings.join(', ')}]) {`,
+      ...wrappedLines.map((l) => `  ${l}`),
+      '}',
+    ];
   }
 
   return wrappedLines;

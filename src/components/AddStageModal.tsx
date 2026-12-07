@@ -294,8 +294,7 @@ export const AddStageModal: React.FC<AddStageModalProps> = ({
           { key: 'MLApplication', label: 'ML' },
         ];
 
-  const showScopeBar =
-    applicationType === 'Infrastructure' || !applicationType;
+  const showScopeBar = !applicationType;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-[2px] p-4">
@@ -310,7 +309,9 @@ export const AddStageModal: React.FC<AddStageModalProps> = ({
             </h2>
             <p className="text-xs text-[#8C96AA] mt-0.5">
               {applicationType === 'Infrastructure'
-                ? 'Choose Terraform or AWS CloudFormation infrastructure stages for your pipeline flow.'
+                ? infraProvider === 'CloudFormation'
+                  ? 'Choose an AWS CloudFormation infrastructure stage for your pipeline flow.'
+                  : 'Choose a Terraform infrastructure stage for your pipeline flow.'
                 : 'Choose any supported stage type and customize its name for this folder or pipeline.'}
             </p>
           </div>

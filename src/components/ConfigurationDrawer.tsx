@@ -27,6 +27,7 @@ import {
   rewritePlaceholderNexusUrl,
 } from '../utils/nexusUrl';
 import { ContextualResourceTab } from './ContextualResourceModal';
+import { TerraformVariableConfigPanel } from './TerraformVariableConfigPanel';
 
 interface ConfigurationDrawerProps {
   mode: 'stage' | 'step' | null;
@@ -36,6 +37,11 @@ interface ConfigurationDrawerProps {
   onSaveStage: (updatedStage: PipelineStage) => void;
   onSaveStep: (stageId: string, updatedStep: PipelineStep) => void;
   onOpenResources?: (tab: ContextualResourceTab) => void;
+  pipelineRepoContext?: {
+    repoUrl?: string;
+    branch?: string;
+    githubConnectionId?: string;
+  };
 }
 
 type DrawerTab = 'config' | 'env';
@@ -82,6 +88,7 @@ export const ConfigurationDrawer: React.FC<ConfigurationDrawerProps> = ({
   onSaveStage,
   onSaveStep,
   onOpenResources,
+  pipelineRepoContext,
 }) => {
   const { state } = useApp();
   const { provisionedNexusUrl } = useAuth();
@@ -2164,10 +2171,6 @@ export const ConfigurationDrawer: React.FC<ConfigurationDrawerProps> = ({
           s.type === 'TerraformApply' ||
           s.type === 'TerraformDestroy';
         const awsConnectors = state.connectors.filter((cn) => cn.type === 'AWS');
-        const showVarFileControls =
-          s.type === 'TerraformPlan' ||
-          s.type === 'TerraformDestroy' ||
-          (s.type === 'TerraformApply' && c.usePlanFile === false);
         const varMode = c.varFileMode || (c.varFile ? 'always' : 'none');
 
         return (
@@ -2227,28 +2230,38 @@ export const ConfigurationDrawer: React.FC<ConfigurationDrawerProps> = ({
                 </div>
               )}
               {s.type === 'TerraformApply' && (
-                <label className="flex items-center gap-2 text-xs text-[#C8D0E0]">
-                  <input
-                    type="checkbox"
-                    checked={c.usePlanFile !== false}
-                    onChange={(e) => updateStepCfg('usePlanFile', e.target.checked)}
-                  />
-                  <span>Apply Saved Plan Output File (tfplan)</span>
-                </label>
+                <>
+                  <div className="px-3 py-2 rounded-md bg-emerald-950/25 border border-emerald-800/40 text-[11px] text-emerald-300">
+                    Executes the saved execution plan (<code className="font-mono">{c.planOutFile || 'tfplan'}</code>) directly using <code className="font-mono">-input=false</code> without re-passing <code className="font-mono">-var-file</code> or runtime variables.
+                  </div>
+                  <div>
+                    <label className={labelCls}>Saved Plan File</label>
+                    <input
+                      type="text"
+                      value={c.planOutFile || 'tfplan'}
+                      onChange={(e) => updateStepCfg('planOutFile', e.target.value)}
+                      className={monoInputCls}
+                    />
+                  </div>
+                </>
               )}
-              {(s.type === 'TerraformPlan' ||
-                (s.type === 'TerraformApply' && c.usePlanFile !== false)) && (
-                <div>
-                  <label className={labelCls}>Plan Output File</label>
-                  <input
-                    type="text"
-                    value={c.planOutFile || 'tfplan'}
-                    onChange={(e) => updateStepCfg('planOutFile', e.target.value)}
-                    className={monoInputCls}
-                  />
-                </div>
+              {s.type === 'TerraformPlan' && (
+                <TerraformVariableConfigPanel
+                  repoUrl={pipelineRepoContext?.repoUrl}
+                  branch={pipelineRepoContext?.branch || 'main'}
+                  githubConnectionId={pipelineRepoContext?.githubConnectionId}
+                  workingDirectory={c.workingDirectory || 'terraform/prod'}
+                  autoLoadedVarFiles={c.autoLoadedVarFiles || []}
+                  selectedVarFiles={c.selectedVarFiles || []}
+                  runtimeVars={c.runtimeVars || []}
+                  planOutFile={c.planOutFile || 'tfplan'}
+                  secrets={state.secrets}
+                  compact
+                  hidePlanPreview
+                  onChange={(patch) => updateStepCfgBatch(patch)}
+                />
               )}
-              {showVarFileControls && (
+              {s.type === 'TerraformDestroy' && (
                 <div className="space-y-2.5 pt-1 border-t border-[#1D2333]">
                   <div className="grid grid-cols-2 gap-3">
                     <div>
@@ -2281,19 +2294,13 @@ export const ConfigurationDrawer: React.FC<ConfigurationDrawerProps> = ({
                       </div>
                     )}
                   </div>
-                  {varMode === 'if-available' && (
-                    <p className="text-[11px] text-[#8C96AA]">
-                      Checks if the .tfvars file exists in the working directory before passing{' '}
-                      <code className="text-[#38C6F4] font-mono">-var-file</code>, so the step succeeds even when no .tfvars file is present.
-                    </p>
-                  )}
                 </div>
               )}
               {(s.type === 'TerraformApply' || s.type === 'TerraformDestroy') && (
                 <label className="flex items-center gap-2 text-xs text-[#C8D0E0]">
                   <input
                     type="checkbox"
-                    checked={Boolean(c.autoApprove)}
+                    checked={s.type === 'TerraformApply' ? c.autoApprove !== false : Boolean(c.autoApprove)}
                     onChange={(e) => updateStepCfg('autoApprove', e.target.checked)}
                   />
                   <span>Auto Approve (-auto-approve)</span>

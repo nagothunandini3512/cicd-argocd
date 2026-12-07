@@ -18,6 +18,10 @@ import {
   getTemplateTotalSteps,
   TemplateResolutionContext,
 } from '../data/stageTemplates';
+import {
+  ALLOWED_TERRAFORM_STAGE_TYPES,
+  DISALLOWED_TERRAFORM_STEP_TYPES,
+} from '../utils/terraformVars';
 
 function templateScopeLabel(tpl: StageTemplate): string {
   const appType = tpl.applicationType || 'WebApplication';
@@ -59,16 +63,36 @@ export const AddStageChoiceModal: React.FC<AddStageChoiceModalProps> = ({
   const [scopeFilter, setScopeFilter] = useState<'matching' | 'all'>('matching');
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>('');
 
+  const isTerraformPipeline =
+    applicationType === 'Infrastructure' && infraProvider !== 'CloudFormation';
+
+  const compatibleTemplates = useMemo(() => {
+    if (!isTerraformPipeline) return stageTemplates;
+    return stageTemplates.filter((t) => {
+      if ((t.applicationType || 'WebApplication') !== 'Infrastructure') return false;
+      if ((t.infraProvider || 'Terraform') !== 'Terraform') return false;
+      return (t.stages || []).every(
+        (st) =>
+          (ALLOWED_TERRAFORM_STAGE_TYPES as readonly string[]).includes(st.type) &&
+          (st.steps || []).every((step) => !DISALLOWED_TERRAFORM_STEP_TYPES.has(step.type))
+      );
+    });
+  }, [stageTemplates, isTerraformPipeline]);
+
   const matchingTemplates = useMemo(() => {
-    if (!applicationType) return stageTemplates;
-    return stageTemplates.filter((t) => (t.applicationType || 'WebApplication') === applicationType);
-  }, [stageTemplates, applicationType]);
+    if (!applicationType) return compatibleTemplates;
+    if (isTerraformPipeline) return compatibleTemplates;
+    return compatibleTemplates.filter(
+      (t) => (t.applicationType || 'WebApplication') === applicationType
+    );
+  }, [compatibleTemplates, applicationType, isTerraformPipeline]);
 
   const sortedTemplates = useMemo(() => {
-    const baseList =
-      scopeFilter === 'matching' && applicationType && matchingTemplates.length > 0
-        ? matchingTemplates
-        : stageTemplates;
+    const baseList = isTerraformPipeline
+      ? matchingTemplates
+      : scopeFilter === 'matching' && applicationType && matchingTemplates.length > 0
+      ? matchingTemplates
+      : compatibleTemplates;
     return [...baseList].sort((a, b) => {
       const aAppMatch = applicationType
         ? (a.applicationType || 'WebApplication') === applicationType
@@ -88,7 +112,14 @@ export const AddStageChoiceModal: React.FC<AddStageChoiceModalProps> = ({
       }
       return 0;
     });
-  }, [stageTemplates, matchingTemplates, scopeFilter, applicationType, infraProvider]);
+  }, [
+    compatibleTemplates,
+    matchingTemplates,
+    scopeFilter,
+    applicationType,
+    infraProvider,
+    isTerraformPipeline,
+  ]);
 
   useEffect(() => {
     if (isOpen) {
@@ -97,16 +128,16 @@ export const AddStageChoiceModal: React.FC<AddStageChoiceModalProps> = ({
       setScopeFilter(applicationType && matchingTemplates.length > 0 ? 'matching' : 'all');
       const firstMatch =
         (applicationType &&
-          stageTemplates.find(
+          compatibleTemplates.find(
             (t) =>
               (t.applicationType || 'WebApplication') === applicationType &&
               (applicationType !== 'Infrastructure' || t.infraProvider === infraProvider)
           )) ||
         matchingTemplates[0] ||
-        stageTemplates[0];
+        compatibleTemplates[0];
       setSelectedTemplateId(firstMatch?.id || '');
     }
-  }, [isOpen, stageTemplates, matchingTemplates, applicationType, infraProvider]);
+  }, [isOpen, compatibleTemplates, matchingTemplates, applicationType, infraProvider]);
 
   const filteredTemplates = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -213,7 +244,7 @@ export const AddStageChoiceModal: React.FC<AddStageChoiceModalProps> = ({
                     2. Import Stage Template
                   </h3>
                   <p className="text-xs text-[#8C96AA] mt-1 leading-relaxed">
-                    Browse saved Stage Template folders ({stageTemplates.length} available) and import preconfigured stages & steps.
+                    Browse saved Stage Template folders ({compatibleTemplates.length} available) and import preconfigured stages & steps.
                   </p>
                 </div>
               </div>
@@ -295,7 +326,7 @@ export const AddStageChoiceModal: React.FC<AddStageChoiceModalProps> = ({
                 />
               </div>
 
-              {applicationType && matchingTemplates.length > 0 && (
+              {applicationType && matchingTemplates.length > 0 && !isTerraformPipeline && (
                 <div className="inline-flex items-center rounded-md border border-[#252B3B] bg-[#0B0D12] p-0.5 w-full">
                   <button
                     type="button"
@@ -319,7 +350,7 @@ export const AddStageChoiceModal: React.FC<AddStageChoiceModalProps> = ({
                         : 'text-[#8C96AA] hover:text-white'
                     }`}
                   >
-                    All Templates ({stageTemplates.length})
+                    All Templates ({compatibleTemplates.length})
                   </button>
                 </div>
               )}

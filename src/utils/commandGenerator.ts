@@ -5,6 +5,12 @@ import {
   PipelineStep,
 } from '../types/cicd';
 import { resolveNexusRepoUrl, rewritePlaceholderNexusUrl } from './nexusUrl';
+import {
+  buildTerraformApplyCommand,
+  buildTerraformPlanCommand,
+  resolveSelectedVarFiles,
+  validateTerraformVarFilePath,
+} from './terraformVars';
 
 export interface CommandPreviewResult {
   command: string;
@@ -433,71 +439,37 @@ export function getInlineCommand(
       });
 
     case 'TerraformPlan': {
-      const workDir = (c.workingDirectory?.trim() || '.').replace(/\/+$/, '');
-      const varFile = c.varFile?.trim() || '';
-      const mode = c.varFileMode || (varFile ? 'always' : 'none');
-      const planOutFile = c.planOutFile?.trim() || 'tfplan';
-      if (mode === 'if-available' && varFile) {
-        const varFilePath = workDir === '.' ? varFile : `${workDir}/${varFile}`;
-        return renderTemplate('TerraformPlan_IfVarFile', {
-          WORKING_DIRECTORY: workDir,
-          VAR_FILE: varFile,
-          VAR_FILE_PATH: varFilePath,
-          PLAN_OUT_FILE: planOutFile,
-        });
-      }
-      return renderTemplate('TerraformPlan', {
-        WORKING_DIRECTORY: workDir,
-        VAR_FILE_FLAG: mode !== 'none' && varFile ? `-var-file=${varFile}` : '',
-        PLAN_OUT_FILE: planOutFile,
-      });
+      return buildTerraformPlanCommand({
+        workingDirectory: c.workingDirectory,
+        selectedVarFiles: c.selectedVarFiles,
+        varFileMode: c.varFileMode,
+        varFile: c.varFile,
+        runtimeVars: c.runtimeVars,
+        planOutFile: c.planOutFile,
+      }).command;
     }
 
     case 'TerraformApply': {
-      const workDir = (c.workingDirectory?.trim() || '.').replace(/\/+$/, '');
-      const autoApproveFlag = c.autoApprove !== false ? '-auto-approve' : '';
-      const usePlan = c.usePlanFile !== false;
-      const varFile = c.varFile?.trim() || '';
-      const mode = c.varFileMode || (varFile ? 'always' : 'none');
-      if (!usePlan && mode === 'if-available' && varFile) {
-        const varFilePath = workDir === '.' ? varFile : `${workDir}/${varFile}`;
-        return renderTemplate('TerraformApply_IfVarFile', {
-          WORKING_DIRECTORY: workDir,
-          AUTO_APPROVE_FLAG: autoApproveFlag,
-          VAR_FILE: varFile,
-          VAR_FILE_PATH: varFilePath,
-        });
-      }
-      const applyTarget = usePlan
-        ? c.planOutFile?.trim() || 'tfplan'
-        : mode !== 'none' && varFile
-        ? `-var-file=${varFile}`
-        : '';
-      return renderTemplate('TerraformApply', {
-        WORKING_DIRECTORY: workDir,
-        AUTO_APPROVE_FLAG: autoApproveFlag,
-        APPLY_TARGET: applyTarget,
+      return buildTerraformApplyCommand({
+        workingDirectory: c.workingDirectory,
+        autoApprove: c.autoApprove,
+        planOutFile: c.planOutFile,
       });
     }
 
     case 'TerraformDestroy': {
       const workDir = (c.workingDirectory?.trim() || '.').replace(/\/+$/, '');
       const autoApproveFlag = c.autoApprove ? '-auto-approve' : '';
-      const varFile = c.varFile?.trim() || '';
-      const mode = c.varFileMode || (varFile ? 'always' : 'none');
-      if (mode === 'if-available' && varFile) {
-        const varFilePath = workDir === '.' ? varFile : `${workDir}/${varFile}`;
-        return renderTemplate('TerraformDestroy_IfVarFile', {
-          WORKING_DIRECTORY: workDir,
-          AUTO_APPROVE_FLAG: autoApproveFlag,
-          VAR_FILE: varFile,
-          VAR_FILE_PATH: varFilePath,
-        });
-      }
+      const selectedFiles = resolveSelectedVarFiles({
+        selectedVarFiles: c.selectedVarFiles,
+        varFileMode: c.varFileMode,
+        varFile: c.varFile,
+      });
+      const varFileFlag = selectedFiles.map((f) => `-var-file="${f}"`).join(' ');
       return renderTemplate('TerraformDestroy', {
         WORKING_DIRECTORY: workDir,
         AUTO_APPROVE_FLAG: autoApproveFlag,
-        VAR_FILE_FLAG: mode !== 'none' && varFile ? `-var-file=${varFile}` : '',
+        VAR_FILE_FLAG: varFileFlag,
       });
     }
 
@@ -920,37 +892,87 @@ export function generateStepCommandPreview(
       if (authMode === 'jenkins_aws_credentials' && !credId) {
         missing.push('Jenkins AWS Credentials ID or AWS Connector is required to provision AWS resources');
       }
-      if (
-        (step.type === 'TerraformPlan' ||
-          step.type === 'TerraformDestroy' ||
-          (step.type === 'TerraformApply' && c.usePlanFile === false)) &&
-        c.varFileMode &&
-        c.varFileMode !== 'none' &&
-        !c.varFile?.trim()
-      ) {
-        missing.push('Enter a .tfvars file name or set Variable File Handling to None');
+
+      const planMeta =
+        step.type === 'TerraformPlan'
+          ? buildTerraformPlanCommand({
+              workingDirectory: c.workingDirectory,
+              selectedVarFiles: c.selectedVarFiles,
+              varFileMode: c.varFileMode,
+              varFile: c.varFile,
+              runtimeVars: c.runtimeVars,
+              planOutFile: c.planOutFile,
+            })
+          : null;
+
+      if (planMeta) {
+        for (const p of planMeta.invalidPaths) {
+          const check = validateTerraformVarFilePath(p);
+          missing.push(check.error || `Invalid variable file path: ${p}`);
+        }
+        for (const k of planMeta.invalidKeys) {
+          missing.push(`Invalid Terraform variable key "${k}": must match ^[A-Za-z_][A-Za-z0-9_]*$`);
+        }
+        for (const k of planMeta.missingCredentialKeys) {
+          missing.push(`Sensitive variable "${k}" requires a credential reference`);
+        }
       }
+
       const noteParts: string[] = [];
-      let jenkinsCommandBlock: string;
-      if (authMode === 'iam_instance_role') {
-        noteParts.push(`Uses Jenkins agent IAM Instance Role / OIDC profile in AWS region ${region}.`);
-        jenkinsCommandBlock = `withEnv(['AWS_DEFAULT_REGION=${region}', 'AWS_REGION=${region}']) {\n  sh '${command}'\n}`;
-      } else {
+      const secretVarBindings = planMeta?.secretBindings || [];
+      const credBindingsList: string[] = [];
+      if (authMode !== 'iam_instance_role') {
         const effectiveCredId = credId || 'aws-prod-credentials';
         noteParts.push(
           `Jenkins injects AWS_ACCESS_KEY_ID & AWS_SECRET_ACCESS_KEY from "${effectiveCredId}" (Region: ${region}).`
         );
-        jenkinsCommandBlock = `withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: '${effectiveCredId}', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY']]) {\n  sh '${command}'\n}`;
+        credBindingsList.push(
+          `[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: '${effectiveCredId}', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY']`
+        );
+      } else {
+        noteParts.push(`Uses Jenkins agent IAM Instance Role / OIDC profile in AWS region ${region}.`);
       }
-      if (
-        (step.type === 'TerraformPlan' ||
-          step.type === 'TerraformDestroy' ||
-          (step.type === 'TerraformApply' && c.usePlanFile === false)) &&
-        c.varFileMode === 'if-available' &&
-        c.varFile?.trim()
-      ) {
-        noteParts.push(`Checks if "${c.varFile.trim()}" exists in working directory before applying -var-file.`);
+
+      if (secretVarBindings.length > 0) {
+        secretVarBindings.forEach((b) => {
+          credBindingsList.push(
+            `string(credentialsId: '${b.credentialId}', variable: 'TF_VAR_${b.key}')`
+          );
+        });
+        noteParts.push(
+          `Sensitive runtime variables (${secretVarBindings.map((b) => `TF_VAR_${b.key}=********`).join(', ')}) are bound via Jenkins withCredentials and masked from logs.`
+        );
       }
+
+      const shLines =
+        secretVarBindings.length > 0
+          ? `  sh '''\n    set +x\n    ${command}\n  '''`
+          : `  sh '${command}'`;
+
+      const jenkinsCommandBlock =
+        credBindingsList.length > 0
+          ? `withCredentials([${credBindingsList.join(', ')}]) {\n${shLines}\n}`
+          : `withEnv(['AWS_DEFAULT_REGION=${region}', 'AWS_REGION=${region}']) {\n${shLines}\n}`;
+
+      if (step.type === 'TerraformPlan') {
+        const selected = resolveSelectedVarFiles({
+          selectedVarFiles: c.selectedVarFiles,
+          varFileMode: c.varFileMode,
+          varFile: c.varFile,
+        });
+        if (selected.length === 0) {
+          noteParts.push(
+            'No additional variable files selected; Terraform automatically loads terraform.tfvars, terraform.tfvars.json, and *.auto.tfvars(.json) in the working directory.'
+          );
+        } else {
+          noteParts.push(`Explicit -var-file precedence order: ${selected.join(' -> ')}.`);
+        }
+      } else if (step.type === 'TerraformApply') {
+        noteParts.push(
+          `Executes the saved plan file (${c.planOutFile?.trim() || 'tfplan'}) directly without re-passing -var-file or runtime variables.`
+        );
+      }
+
       return {
         command,
         jenkinsCommandBlock,

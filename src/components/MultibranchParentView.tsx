@@ -35,6 +35,8 @@ import {
   getEffectiveBranchStages,
   getRuntimeVersionsForLanguage,
 } from '../services/jenkinsMultibranchService';
+import { useApp } from '../context/AppContext';
+import { TerraformVariableConfigPanel } from './TerraformVariableConfigPanel';
 
 interface MultibranchParentViewProps {
   pipeline: Pipeline;
@@ -61,6 +63,7 @@ export const MultibranchParentView: React.FC<MultibranchParentViewProps> = ({
   onOpenTemplateLibrary,
   onUpdateBranchConfig,
 }) => {
+  const { state } = useApp();
   const mb = pipeline.multibranchConfig;
   const isInfra = pipeline.applicationType === 'Infrastructure';
   const defaultInfraProvider: InfraProvider =
@@ -527,7 +530,7 @@ export const MultibranchParentView: React.FC<MultibranchParentViewProps> = ({
 
       {settingsBranch && branchDraft && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-[2px] p-4">
-          <div className="w-full max-w-lg rounded-xl border border-[#282F42] bg-[#121620] shadow-2xl overflow-hidden">
+          <div className="w-full max-w-2xl rounded-xl border border-[#282F42] bg-[#121620] shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
             <div className="px-6 py-4 border-b border-[#222838] bg-[#151A26] flex items-center justify-between">
               <div>
                 <h3 className="text-sm font-semibold text-white">
@@ -554,7 +557,7 @@ export const MultibranchParentView: React.FC<MultibranchParentViewProps> = ({
             </div>
 
             {isInfra ? (
-              <div className="p-6 space-y-4">
+              <div className="p-6 space-y-4 overflow-y-auto flex-1">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-[11px] text-[#9BA5BA] mb-1">IaC Engine</label>
@@ -634,41 +637,22 @@ export const MultibranchParentView: React.FC<MultibranchParentViewProps> = ({
                 </div>
 
                 {(branchDraft.infraProvider || defaultInfraProvider) === 'Terraform' && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-[11px] text-[#9BA5BA] mb-1">
-                        .tfvars Handling
-                      </label>
-                      <select
-                        value={branchDraft.varFileMode || 'if-available'}
-                        onChange={(e) =>
-                          setBranchDraft({
-                            ...branchDraft,
-                            varFileMode: e.target.value as 'none' | 'always' | 'if-available',
-                          })
-                        }
-                        className="w-full px-2.5 py-1.5 rounded bg-[#0B0D12] border border-[#283044] text-xs text-white"
-                      >
-                        <option value="if-available">Use .tfvars if file exists</option>
-                        <option value="always">Always pass -var-file</option>
-                        <option value="none">No .tfvars file</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-[#9BA5BA] mb-1">
-                        .tfvars File Name
-                      </label>
-                      <input
-                        type="text"
-                        value={branchDraft.varFile ?? 'terraform.tfvars'}
-                        onChange={(e) =>
-                          setBranchDraft({ ...branchDraft, varFile: e.target.value })
-                        }
-                        disabled={(branchDraft.varFileMode || 'if-available') === 'none'}
-                        className="w-full px-2.5 py-1.5 rounded bg-[#0B0D12] border border-[#283044] disabled:opacity-50 text-xs text-white font-mono"
-                      />
-                    </div>
-                  </div>
+                  <TerraformVariableConfigPanel
+                    repoUrl={mb.repoUrl}
+                    branch={settingsBranch}
+                    githubConnectionId={mb.githubConnectionId || pipeline.githubConnectionId}
+                    workingDirectory={branchDraft.workingDirectory || 'terraform/prod'}
+                    onWorkingDirectoryChange={(dir) =>
+                      setBranchDraft({ ...branchDraft, workingDirectory: dir })
+                    }
+                    autoLoadedVarFiles={branchDraft.autoLoadedVarFiles || []}
+                    selectedVarFiles={branchDraft.selectedVarFiles || []}
+                    runtimeVars={branchDraft.runtimeVars || []}
+                    planOutFile={branchDraft.planOutFile || 'tfplan'}
+                    secrets={state.secrets}
+                    compact
+                    onChange={(patch) => setBranchDraft({ ...branchDraft, ...patch })}
+                  />
                 )}
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

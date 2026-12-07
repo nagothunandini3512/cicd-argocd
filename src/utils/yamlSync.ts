@@ -10,6 +10,7 @@ import {
 } from '../types/cicd';
 import { STEP_CATALOG } from '../data/stepCatalog';
 import { createId, slugifyIdentifier } from './formatters';
+import { ALLOWED_TERRAFORM_STAGE_TYPES, DISALLOWED_TERRAFORM_STEP_TYPES } from './terraformVars';
 
 interface YamlPipelineDoc {
   pipeline: {
@@ -433,14 +434,31 @@ export function validateAndParsePipelineYaml(
     }
   }
 
+  const applicationType: ApplicationType = VALID_APP_TYPES.includes(p.applicationType)
+    ? p.applicationType
+    : basePipeline.applicationType || 'WebApplication';
+
+  const isTerraformPipeline =
+    applicationType === 'Infrastructure' &&
+    (basePipeline.infraProvider || 'Terraform') === 'Terraform';
+  if (isTerraformPipeline) {
+    for (const st of stages) {
+      if (!(ALLOWED_TERRAFORM_STAGE_TYPES as readonly string[]).includes(st.type)) {
+        errors.push(`Stage type "${st.type}" is not permitted in Terraform pipelines.`);
+      }
+      for (const s of st.steps) {
+        if (DISALLOWED_TERRAFORM_STEP_TYPES.has(s.type)) {
+          errors.push(`Step type "${s.type}" is not permitted in Terraform pipelines.`);
+        }
+      }
+    }
+  }
+
   if (errors.length > 0) {
     return { valid: false, errors };
   }
 
   const tags: string[] = Array.isArray(p.tags) ? p.tags.map(String) : basePipeline.tags;
-  const applicationType: ApplicationType = VALID_APP_TYPES.includes(p.applicationType)
-    ? p.applicationType
-    : basePipeline.applicationType || 'WebApplication';
 
   const variables = Array.isArray(p.variables)
     ? p.variables.map((v: any) => ({

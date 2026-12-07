@@ -10,6 +10,7 @@ import {
   StepType,
 } from '../types/cicd';
 import { createId, slugifyIdentifier } from '../utils/formatters';
+import { DISALLOWED_TERRAFORM_STEP_TYPES } from '../utils/terraformVars';
 
 export interface StepCatalogEntry {
   type: StepType;
@@ -49,7 +50,7 @@ export const APPLICATION_TYPE_METADATA: Record<
     label: 'Infrastructure',
     shortLabel: 'Infrastructure',
     description:
-      'Provision cloud resources with Terraform, configure nodes with Ansible, scan IaC, and manage Kubernetes clusters.',
+      'Provision cloud resources with Terraform or AWS CloudFormation, scan IaC security, and manage approval workflows.',
     studioTitle: 'Infrastructure Pipeline Studio',
   },
 };
@@ -98,7 +99,7 @@ export const STAGE_METADATA: Record<
   // Infrastructure stages
   SourceControl: {
     label: 'Source Control',
-    description: 'Checkout Terraform modules, CloudFormation templates, Ansible playbooks, and infra manifests from Git.',
+    description: 'Checkout Terraform modules and CloudFormation templates from Git.',
     categories: ['Source Control'],
   },
   TerraformFormat: {
@@ -250,8 +251,6 @@ export function getStageTypesForApplication(
         'Approval',
         'TerraformApply',
         'TerraformDestroy',
-        'ConfigurationManagement',
-        'InfrastructureDeployment',
         'Custom',
       ];
     case 'LLMApplication':
@@ -1060,7 +1059,10 @@ export const STEP_CATALOG: StepCatalogEntry[] = [
       terraformVersion: '1.9.5',
       workingDirectory: 'terraform/prod',
       varFileMode: 'if-available',
-      varFile: 'terraform.tfvars',
+      varFile: '',
+      autoLoadedVarFiles: [],
+      selectedVarFiles: [],
+      runtimeVars: [],
       planOutFile: 'tfplan',
       awsAuthMode: 'jenkins_aws_credentials',
       awsConnectorRef: 'aws_prod_iam',
@@ -1074,13 +1076,11 @@ export const STEP_CATALOG: StepCatalogEntry[] = [
     label: 'Terraform Apply',
     category: 'Terraform',
     stageTypes: ['TerraformApply', 'InfrastructureProvisioning'],
-    description: 'Apply planned Terraform infrastructure changes to target cloud accounts.',
+    description: 'Apply the saved Terraform execution plan (tfplan) to target cloud accounts.',
     defaultConfig: {
       terraformVersion: '1.9.5',
       workingDirectory: 'terraform/prod',
       usePlanFile: true,
-      varFileMode: 'if-available',
-      varFile: 'terraform.tfvars',
       planOutFile: 'tfplan',
       autoApprove: true,
       awsAuthMode: 'jenkins_aws_credentials',
@@ -1476,9 +1476,15 @@ export const STEP_CATALOG: StepCatalogEntry[] = [
 
 export function getStepsForStageType(
   stageType: StageType,
-  _appType?: ApplicationType
+  appType?: ApplicationType,
+  infraProvider?: InfraProvider
 ): StepCatalogEntry[] {
-  return STEP_CATALOG.filter((entry) => entry.stageTypes.includes(stageType));
+  const isTerraform = appType === 'Infrastructure' && infraProvider !== 'CloudFormation';
+  return STEP_CATALOG.filter((entry) => {
+    if (!entry.stageTypes.includes(stageType)) return false;
+    if (isTerraform && DISALLOWED_TERRAFORM_STEP_TYPES.has(entry.type)) return false;
+    return true;
+  });
 }
 
 export function createStepFromCatalog(type: StepType, customName?: string): PipelineStep {
@@ -1554,7 +1560,17 @@ export function createDefaultInfrastructureStages(
   const awsRegion = awsDefaults?.awsRegion?.trim() || 'us-east-1';
   const tfWorkDir = awsDefaults?.workingDirectory?.trim() || 'terraform/prod';
   const tfVarFileMode = awsDefaults?.varFileMode || 'if-available';
-  const tfVarFile = awsDefaults?.varFile !== undefined ? awsDefaults.varFile : 'terraform.tfvars';
+  const tfVarFile = awsDefaults?.varFile !== undefined ? awsDefaults.varFile : '';
+  const tfAutoLoadedVarFiles = Array.isArray(awsDefaults?.autoLoadedVarFiles)
+    ? [...awsDefaults.autoLoadedVarFiles]
+    : [];
+  const tfSelectedVarFiles = Array.isArray(awsDefaults?.selectedVarFiles)
+    ? [...awsDefaults.selectedVarFiles]
+    : [];
+  const tfRuntimeVars = Array.isArray(awsDefaults?.runtimeVars)
+    ? awsDefaults.runtimeVars.map((v) => ({ ...v }))
+    : [];
+  const tfPlanOutFile = awsDefaults?.planOutFile?.trim() || 'tfplan';
 
   const checkoutStage = createEmptyStage(
     'SourceControl',
@@ -1704,6 +1720,10 @@ export function createDefaultInfrastructureStages(
     ...tfAwsPatch,
     varFileMode: tfVarFileMode,
     varFile: tfVarFile,
+    autoLoadedVarFiles: tfAutoLoadedVarFiles,
+    selectedVarFiles: tfSelectedVarFiles,
+    runtimeVars: tfRuntimeVars,
+    planOutFile: tfPlanOutFile,
   };
   planStage.steps = [planStep];
 
@@ -1724,14 +1744,14 @@ export function createDefaultInfrastructureStages(
     'TerraformApply',
     'Apply',
     'terraform_apply',
-    'Apply the approved Terraform execution plan.'
+    'Apply the approved Terraform saved plan (tfplan).'
   );
   const applyStep = createStepFromCatalog('TerraformApply', 'Terraform Apply');
   applyStep.config = {
     ...applyStep.config,
     ...tfAwsPatch,
-    varFileMode: tfVarFileMode,
-    varFile: tfVarFile,
+    usePlanFile: true,
+    planOutFile: tfPlanOutFile,
   };
   applyStage.steps = [applyStep];
 
@@ -1768,7 +1788,8 @@ export function applyInfraDefaultsToStep(
   const awsRegion = awsDefaults.awsRegion?.trim() || 'us-east-1';
   const tfWorkDir = awsDefaults.workingDirectory?.trim() || 'terraform/prod';
   const tfVarFileMode = awsDefaults.varFileMode || 'if-available';
-  const tfVarFile = awsDefaults.varFile !== undefined ? awsDefaults.varFile : 'terraform.tfvars';
+  const tfVarFile = awsDefaults.varFile !== undefined ? awsDefaults.varFile : '';
+  const tfPlanOutFile = awsDefaults.planOutFile?.trim() || 'tfplan';
 
   if (step.type === 'TerraformFormat') {
     nextConfig.workingDirectory = tfWorkDir;
@@ -1780,11 +1801,7 @@ export function applyInfraDefaultsToStep(
     nextConfig.awsConnectorRef = awsConnectorRef;
     nextConfig.awsCredentialsId = awsCredentialsId;
     nextConfig.awsRegion = awsRegion;
-  } else if (
-    step.type === 'TerraformPlan' ||
-    step.type === 'TerraformApply' ||
-    step.type === 'TerraformDestroy'
-  ) {
+  } else if (step.type === 'TerraformPlan') {
     nextConfig.workingDirectory = tfWorkDir;
     nextConfig.awsAuthMode = awsAuthMode;
     nextConfig.awsConnectorRef = awsConnectorRef;
@@ -1792,6 +1809,35 @@ export function applyInfraDefaultsToStep(
     nextConfig.awsRegion = awsRegion;
     nextConfig.varFileMode = tfVarFileMode;
     nextConfig.varFile = tfVarFile;
+    nextConfig.planOutFile = tfPlanOutFile;
+    if (Array.isArray(awsDefaults.autoLoadedVarFiles)) {
+      nextConfig.autoLoadedVarFiles = [...awsDefaults.autoLoadedVarFiles];
+    }
+    if (Array.isArray(awsDefaults.selectedVarFiles)) {
+      nextConfig.selectedVarFiles = [...awsDefaults.selectedVarFiles];
+    }
+    if (Array.isArray(awsDefaults.runtimeVars)) {
+      nextConfig.runtimeVars = awsDefaults.runtimeVars.map((v) => ({ ...v }));
+    }
+  } else if (step.type === 'TerraformApply') {
+    nextConfig.workingDirectory = tfWorkDir;
+    nextConfig.awsAuthMode = awsAuthMode;
+    nextConfig.awsConnectorRef = awsConnectorRef;
+    nextConfig.awsCredentialsId = awsCredentialsId;
+    nextConfig.awsRegion = awsRegion;
+    nextConfig.usePlanFile = true;
+    nextConfig.planOutFile = tfPlanOutFile;
+  } else if (step.type === 'TerraformDestroy') {
+    nextConfig.workingDirectory = tfWorkDir;
+    nextConfig.awsAuthMode = awsAuthMode;
+    nextConfig.awsConnectorRef = awsConnectorRef;
+    nextConfig.awsCredentialsId = awsCredentialsId;
+    nextConfig.awsRegion = awsRegion;
+    nextConfig.varFileMode = tfVarFileMode;
+    nextConfig.varFile = tfVarFile;
+    if (Array.isArray(awsDefaults.selectedVarFiles)) {
+      nextConfig.selectedVarFiles = [...awsDefaults.selectedVarFiles];
+    }
   } else if (
     step.type === 'CloudFormationValidate' ||
     step.type === 'CloudFormationPackage' ||

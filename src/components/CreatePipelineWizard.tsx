@@ -29,6 +29,7 @@ import {
   Pipeline,
   PipelineMode,
   SecretItem,
+  TerraformRuntimeVar,
 } from '../types/cicd';
 import { createDefaultInfrastructureStages } from '../data/stepCatalog';
 import { createId, slugifyIdentifier } from '../utils/formatters';
@@ -37,6 +38,7 @@ import {
   createDefaultGlobalSecurity,
 } from '../services/jenkinsMultibranchService';
 import { MultibranchWizardFlow } from './MultibranchWizardSteps';
+import { TerraformVariableConfigPanel } from './TerraformVariableConfigPanel';
 
 interface GitHubRepoItem {
   id: number;
@@ -136,7 +138,11 @@ export const CreatePipelineWizard: React.FC = () => {
   const [tfVarFileMode, setTfVarFileMode] = useState<'none' | 'always' | 'if-available'>(
     'if-available'
   );
-  const [tfVarFile, setTfVarFile] = useState('terraform.tfvars');
+  const [tfVarFile, setTfVarFile] = useState('');
+  const [tfAutoLoadedVarFiles, setTfAutoLoadedVarFiles] = useState<string[]>([]);
+  const [tfSelectedVarFiles, setTfSelectedVarFiles] = useState<string[]>([]);
+  const [tfRuntimeVars, setTfRuntimeVars] = useState<TerraformRuntimeVar[]>([]);
+  const [tfPlanOutFile, setTfPlanOutFile] = useState('tfplan');
   const [name, setName] = useState('');
   const [identifier, setIdentifier] = useState('');
   const [identifierTouched, setIdentifierTouched] = useState(false);
@@ -203,7 +209,11 @@ export const CreatePipelineWizard: React.FC = () => {
     setAwsRegion(defaultAwsConn?.config?.region || 'us-east-1');
     setTfWorkingDir('terraform/prod');
     setTfVarFileMode('if-available');
-    setTfVarFile('terraform.tfvars');
+    setTfVarFile('');
+    setTfAutoLoadedVarFiles([]);
+    setTfSelectedVarFiles([]);
+    setTfRuntimeVars([]);
+    setTfPlanOutFile('tfplan');
     setName('');
     setIdentifier('');
     setIdentifierTouched(false);
@@ -418,6 +428,10 @@ export const CreatePipelineWizard: React.FC = () => {
             workingDirectory: tfWorkingDir.trim() || 'terraform/prod',
             varFileMode: tfVarFileMode,
             varFile: tfVarFile.trim(),
+            autoLoadedVarFiles: tfAutoLoadedVarFiles,
+            selectedVarFiles: tfSelectedVarFiles,
+            runtimeVars: tfRuntimeVars,
+            planOutFile: tfPlanOutFile.trim() || 'tfplan',
           }
         : undefined;
 
@@ -1098,55 +1112,36 @@ export const CreatePipelineWizard: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Terraform .tfvars Option */}
+                {/* Terraform Variable Configuration */}
                 {infraProvider === 'Terraform' && (
-                  <div className="pt-2 border-t border-[#1C2832] space-y-2.5">
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                      <div>
-                        <label className="block text-xs text-[#C8D0E0] mb-1">
-                          Terraform Directory
-                        </label>
-                        <input
-                          type="text"
-                          value={tfWorkingDir}
-                          onChange={(e) => setTfWorkingDir(e.target.value)}
-                          placeholder="terraform/prod"
-                          className="w-full px-3 py-2 rounded-md bg-[#0B0D12] border border-[#283044] text-xs text-white font-mono"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#C8D0E0] mb-1">
-                          .tfvars Handling
-                        </label>
-                        <select
-                          value={tfVarFileMode}
-                          onChange={(e) =>
-                            setTfVarFileMode(
-                              e.target.value as 'none' | 'always' | 'if-available'
-                            )
-                          }
-                          className="w-full px-3 py-2 rounded-md bg-[#0B0D12] border border-[#283044] text-xs text-white"
-                        >
-                          <option value="if-available">Use .tfvars if file exists</option>
-                          <option value="always">Always pass -var-file</option>
-                          <option value="none">No .tfvars file</option>
-                        </select>
-                      </div>
-                      {tfVarFileMode !== 'none' && (
-                        <div>
-                          <label className="block text-xs text-[#C8D0E0] mb-1">
-                            .tfvars File Name
-                          </label>
-                          <input
-                            type="text"
-                            value={tfVarFile}
-                            onChange={(e) => setTfVarFile(e.target.value)}
-                            placeholder="terraform.tfvars"
-                            className="w-full px-3 py-2 rounded-md bg-[#0B0D12] border border-[#283044] text-xs text-white font-mono"
-                          />
-                        </div>
-                      )}
-                    </div>
+                  <div className="pt-2 border-t border-[#1C2832]">
+                    <TerraformVariableConfigPanel
+                      repoUrl={repoUrl}
+                      branch={resolvedSingleBranch || 'main'}
+                      githubConnectionId={selectedGithubConnId}
+                      workingDirectory={tfWorkingDir}
+                      onWorkingDirectoryChange={setTfWorkingDir}
+                      autoLoadedVarFiles={tfAutoLoadedVarFiles}
+                      selectedVarFiles={tfSelectedVarFiles}
+                      runtimeVars={tfRuntimeVars}
+                      planOutFile={tfPlanOutFile}
+                      secrets={state.secrets}
+                      compact
+                      onChange={(patch) => {
+                        if (patch.autoLoadedVarFiles !== undefined) {
+                          setTfAutoLoadedVarFiles(patch.autoLoadedVarFiles);
+                        }
+                        if (patch.selectedVarFiles !== undefined) {
+                          setTfSelectedVarFiles(patch.selectedVarFiles);
+                        }
+                        if (patch.runtimeVars !== undefined) {
+                          setTfRuntimeVars(patch.runtimeVars);
+                        }
+                        if (patch.planOutFile !== undefined) {
+                          setTfPlanOutFile(patch.planOutFile);
+                        }
+                      }}
+                    />
                   </div>
                 )}
 

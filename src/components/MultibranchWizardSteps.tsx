@@ -31,6 +31,7 @@ import {
   filterBranchesByPatterns,
   getBuildFileForTool,
 } from '../services/jenkinsMultibranchService';
+import { TerraformVariableConfigPanel } from './TerraformVariableConfigPanel';
 
 interface GitHubRepoApiItem {
   id: number;
@@ -93,7 +94,7 @@ export const MultibranchWizardFlow: React.FC<MultibranchWizardProps> = ({
   error,
   setError,
 }) => {
-  const { upsertConnector, upsertSecret, githubConnections, createGithubConnection, addToast } =
+  const { state, upsertConnector, upsertSecret, githubConnections, createGithubConnection, addToast } =
     useApp();
   const { user } = useAuth();
   const actorName = user?.full_name || user?.username || 'Tenant User';
@@ -133,7 +134,11 @@ export const MultibranchWizardFlow: React.FC<MultibranchWizardProps> = ({
     awsRegion: awsConnectors[0]?.config?.region || 'us-east-1',
     workingDirectory: 'terraform/prod',
     varFileMode: 'if-available',
-    varFile: 'terraform.tfvars',
+    varFile: '',
+    autoLoadedVarFiles: [],
+    selectedVarFiles: [],
+    runtimeVars: [],
+    planOutFile: 'tfplan',
   };
 
   const syncBranchConfigs = (
@@ -207,6 +212,10 @@ export const MultibranchWizardFlow: React.FC<MultibranchWizardProps> = ({
           workingDirectory: nextAws.workingDirectory || bCfg.workingDirectory,
           varFileMode: nextAws.varFileMode || bCfg.varFileMode,
           varFile: nextAws.varFile !== undefined ? nextAws.varFile : bCfg.varFile,
+          autoLoadedVarFiles: nextAws.autoLoadedVarFiles ?? bCfg.autoLoadedVarFiles,
+          selectedVarFiles: nextAws.selectedVarFiles ?? bCfg.selectedVarFiles,
+          runtimeVars: nextAws.runtimeVars ?? bCfg.runtimeVars,
+          planOutFile: nextAws.planOutFile || bCfg.planOutFile,
           stages:
             bCfg.stages.length > 0
               ? createDefaultInfrastructureStages(prov, prev.repoUrl, bName, nextAws)
@@ -970,47 +979,23 @@ export const MultibranchWizardFlow: React.FC<MultibranchWizardProps> = ({
             </div>
 
             {activeInfraProvider === 'Terraform' && (
-              <div className="pt-2 border-t border-[#1C2832] grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-xs text-[#C8D0E0] mb-1">
-                    Terraform Directory
-                  </label>
-                  <input
-                    type="text"
-                    value={activeAwsDefaults.workingDirectory || 'terraform/prod'}
-                    onChange={(e) =>
-                      updateInfraAwsDefaults({ workingDirectory: e.target.value })
-                    }
-                    className="w-full px-3 py-2 rounded-md bg-[#0B0D12] border border-[#283044] text-xs text-white font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-[#C8D0E0] mb-1">.tfvars Handling</label>
-                  <select
-                    value={activeAwsDefaults.varFileMode || 'if-available'}
-                    onChange={(e) =>
-                      updateInfraAwsDefaults({
-                        varFileMode: e.target.value as 'none' | 'always' | 'if-available',
-                      })
-                    }
-                    className="w-full px-3 py-2 rounded-md bg-[#0B0D12] border border-[#283044] text-xs text-white"
-                  >
-                    <option value="if-available">Use .tfvars if file exists</option>
-                    <option value="always">Always pass -var-file</option>
-                    <option value="none">No .tfvars file</option>
-                  </select>
-                </div>
-                {(activeAwsDefaults.varFileMode || 'if-available') !== 'none' && (
-                  <div>
-                    <label className="block text-xs text-[#C8D0E0] mb-1">.tfvars File Name</label>
-                    <input
-                      type="text"
-                      value={activeAwsDefaults.varFile ?? 'terraform.tfvars'}
-                      onChange={(e) => updateInfraAwsDefaults({ varFile: e.target.value })}
-                      className="w-full px-3 py-2 rounded-md bg-[#0B0D12] border border-[#283044] text-xs text-white font-mono"
-                    />
-                  </div>
-                )}
+              <div className="pt-2 border-t border-[#1C2832]">
+                <TerraformVariableConfigPanel
+                  repoUrl={mbConfig.repoUrl}
+                  branch={mbConfig.selectedBranches[0] || mbConfig.discoveredBranches[0]?.name || 'main'}
+                  githubConnectionId={mbConfig.githubConnectionId}
+                  workingDirectory={activeAwsDefaults.workingDirectory || 'terraform/prod'}
+                  onWorkingDirectoryChange={(dir) =>
+                    updateInfraAwsDefaults({ workingDirectory: dir })
+                  }
+                  autoLoadedVarFiles={activeAwsDefaults.autoLoadedVarFiles || []}
+                  selectedVarFiles={activeAwsDefaults.selectedVarFiles || []}
+                  runtimeVars={activeAwsDefaults.runtimeVars || []}
+                  planOutFile={activeAwsDefaults.planOutFile || 'tfplan'}
+                  secrets={state.secrets}
+                  compact
+                  onChange={(patch) => updateInfraAwsDefaults(patch)}
+                />
               </div>
             )}
 

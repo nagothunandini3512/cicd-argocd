@@ -801,7 +801,7 @@ function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
 // ---------------------------------------------------------------------------
 function parseGitHubOwnerRepo(repoUrl: string): { owner: string; repo: string } {
   const cleaned = (repoUrl || '').trim().replace(/\.git$/, '').replace(/\/+$/, '');
-  const match = cleaned.match(/github\.com[:/]([^/]+)\/([^/]+)$/i);
+  const match = cleaned.match(/github\.com[:/]([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/i);
   if (match) {
     return { owner: match[1], repo: match[2] };
   }
@@ -813,15 +813,18 @@ function parseGitHubOwnerRepo(repoUrl: string): { owner: string; repo: string } 
 }
 
 async function githubFetch(endpoint: string, token: string, init: RequestInit = {}) {
+  const headers: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'DevForge-CICD-Platform',
+    'X-GitHub-Api-Version': '2022-11-28',
+    ...((init.headers as Record<string, string>) || {}),
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
   const resp = await fetch(`https://api.github.com${endpoint}`, {
     ...init,
-    headers: {
-      Accept: 'application/vnd.github+json',
-      Authorization: `Bearer ${token}`,
-      'User-Agent': 'DevForge-CICD-Platform',
-      'X-GitHub-Api-Version': '2022-11-28',
-      ...(init.headers || {}),
-    },
+    headers,
   });
   const text = await resp.text();
   let json: any = null;
@@ -846,6 +849,219 @@ function getConnectionToken(subId: string, connId: string): { conn: any; token: 
     throw new HttpError(401, 'Stored GitHub token missing.');
   }
   return { conn, token };
+}
+
+// ---------------------------------------------------------------------------
+// Terraform Validation & Security Sanitizers
+// ---------------------------------------------------------------------------
+const ALLOWED_TERRAFORM_STAGE_TYPES = new Set([
+  'SourceControl',
+  'TerraformFormat',
+  'TerraformValidate',
+  'InfrastructureSecurity',
+  'TerraformPlan',
+  'Approval',
+  'TerraformApply',
+  'TerraformDestroy',
+  'Custom',
+]);
+
+const DISALLOWED_TERRAFORM_STEP_TYPES = new Set([
+  'AnsiblePlaybook',
+  'AnsibleInventory',
+  'AnsibleValidation',
+  'ClusterConfiguration',
+  'NamespaceManagement',
+  'KubernetesResourceDeployment',
+]);
+
+const TF_SHELL_META_RE = /[;&|`$><(){}[\]!#*?'"\\\r\n\t]/;
+const TF_VAR_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function normalizeTfWorkingDir(rawDir: unknown): string {
+  const raw = String(rawDir ?? '.').trim().replace(/^\/+/, '').replace(/\/+$/, '');
+  if (!raw || raw === '.') return '';
+  if (raw.includes('..') || raw.includes('\\') || raw.includes('\0') || TF_SHELL_META_RE.test(raw) || /\s/.test(raw)) {
+    throw new HttpError(400, `Invalid Terraform working directory "${raw}".`);
+  }
+  const segments = raw.split('/');
+  if (segments.some((s) => !s || s === '.' || s === '..')) {
+    throw new HttpError(400, `Invalid Terraform working directory "${raw}".`);
+  }
+  return raw;
+}
+
+function validateTfVarFilePathServer(rawPath: unknown): string {
+  const raw = String(rawPath ?? '').trim().replace(/^\.\//, '');
+  if (!raw || raw.length > 240) {
+    throw new HttpError(400, 'Terraform variable file path must be between 1 and 240 characters.');
+  }
+  if (
+    raw.startsWith('/') ||
+    raw.startsWith('~') ||
+    raw.includes('\\') ||
+    raw.includes('\0') ||
+    TF_SHELL_META_RE.test(raw) ||
+    /\s/.test(raw)
+  ) {
+    throw new HttpError(400, `Invalid Terraform variable file path "${raw}".`);
+  }
+  const segments = raw.split('/');
+  if (segments.some((s) => !s || s === '.' || s === '..' || s === '.terraform')) {
+    throw new HttpError(400, `Unsafe path segment in Terraform variable file "${raw}".`);
+  }
+  const lower = raw.toLowerCase();
+  if (!lower.endsWith('.tfvars') && !lower.endsWith('.tfvars.json')) {
+    throw new HttpError(400, `Unsupported Terraform variable file "${raw}": must end in .tfvars or .tfvars.json.`);
+  }
+  return raw;
+}
+
+function isAutoLoadedTfVarFileServer(relPath: string): boolean {
+  if (!relPath || relPath.includes('/')) return false;
+  const lower = relPath.toLowerCase();
+  return (
+    lower === 'terraform.tfvars' ||
+    lower === 'terraform.tfvars.json' ||
+    lower.endsWith('.auto.tfvars') ||
+    lower.endsWith('.auto.tfvars.json')
+  );
+}
+
+function sanitizeTerraformRuntimeVarsServer(rawVars: unknown): any[] {
+  if (!Array.isArray(rawVars)) return [];
+  const out: any[] = [];
+  for (const item of rawVars) {
+    if (!item || typeof item !== 'object') continue;
+    const key = String(item.key ?? '').trim();
+    if (!key) continue;
+    if (!TF_VAR_KEY_RE.test(key)) {
+      throw new HttpError(
+        400,
+        `Invalid Terraform variable key "${key}". Keys must start with a letter or underscore and contain only alphanumeric or underscore characters.`
+      );
+    }
+    const isSecret = Boolean(item.isSecret);
+    if (isSecret) {
+      const credRef = String(item.credentialRef ?? '').trim();
+      if (!credRef) {
+        throw new HttpError(
+          400,
+          `Sensitive Terraform runtime variable "${key}" requires a credential reference.`
+        );
+      }
+      out.push({
+        key,
+        value: '',
+        isSecret: true,
+        credentialRef: credRef,
+      });
+    } else {
+      out.push({
+        key,
+        value: String(item.value ?? ''),
+        isSecret: false,
+      });
+    }
+  }
+  return out;
+}
+
+function validateAndSanitizeTerraformStages(stages: any[]): void {
+  if (!Array.isArray(stages)) return;
+  for (const stage of stages) {
+    if (!stage || typeof stage !== 'object') continue;
+    const stageType = String(stage.type || '');
+    if (!ALLOWED_TERRAFORM_STAGE_TYPES.has(stageType)) {
+      throw new HttpError(
+        400,
+        `Stage type "${stageType}" is not supported in Terraform pipelines.`
+      );
+    }
+    if (Array.isArray(stage.steps)) {
+      for (const step of stage.steps) {
+        if (!step || typeof step !== 'object') continue;
+        if (DISALLOWED_TERRAFORM_STEP_TYPES.has(String(step.type || ''))) {
+          throw new HttpError(
+            400,
+            `Step type "${step.type}" is not supported in Terraform pipelines.`
+          );
+        }
+        if (step.config && typeof step.config === 'object') {
+          if (step.config.workingDirectory !== undefined) {
+            normalizeTfWorkingDir(step.config.workingDirectory);
+          }
+          if (step.type === 'TerraformApply') {
+            step.config.usePlanFile = true;
+            step.config.planOutFile = String(step.config.planOutFile || 'tfplan').trim() || 'tfplan';
+            delete step.config.selectedVarFiles;
+            delete step.config.autoLoadedVarFiles;
+            delete step.config.runtimeVars;
+            delete step.config.varFile;
+          } else {
+            if (Array.isArray(step.config.selectedVarFiles)) {
+              step.config.selectedVarFiles = step.config.selectedVarFiles.map((f: unknown) =>
+                validateTfVarFilePathServer(f)
+              );
+            }
+            if (Array.isArray(step.config.autoLoadedVarFiles)) {
+              step.config.autoLoadedVarFiles = step.config.autoLoadedVarFiles.map((f: unknown) =>
+                validateTfVarFilePathServer(f)
+              );
+            }
+            if (step.config.runtimeVars !== undefined) {
+              step.config.runtimeVars = sanitizeTerraformRuntimeVarsServer(step.config.runtimeVars);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+function sanitizeTerraformInfraDefaults(defaults: any): void {
+  if (!defaults || typeof defaults !== 'object') return;
+  if (defaults.workingDirectory !== undefined) {
+    normalizeTfWorkingDir(defaults.workingDirectory);
+  }
+  if (Array.isArray(defaults.selectedVarFiles)) {
+    defaults.selectedVarFiles = defaults.selectedVarFiles.map((f: unknown) =>
+      validateTfVarFilePathServer(f)
+    );
+  }
+  if (Array.isArray(defaults.autoLoadedVarFiles)) {
+    defaults.autoLoadedVarFiles = defaults.autoLoadedVarFiles.map((f: unknown) =>
+      validateTfVarFilePathServer(f)
+    );
+  }
+  if (defaults.runtimeVars !== undefined) {
+    defaults.runtimeVars = sanitizeTerraformRuntimeVarsServer(defaults.runtimeVars);
+  }
+}
+
+function validateAndSanitizeTerraformPipelinePayload(body: any): void {
+  const pipeCfg = body?.pipeline_configuration;
+  const branchCfg = body?.branch_configuration;
+  const appType = pipeCfg?.applicationType;
+  const infraProvider = pipeCfg?.infraProvider || 'Terraform';
+  if (appType !== 'Infrastructure' || infraProvider !== 'Terraform') return;
+
+  sanitizeTerraformInfraDefaults(pipeCfg?.infraAwsDefaults);
+  if (Array.isArray(pipeCfg?.stages)) {
+    validateAndSanitizeTerraformStages(pipeCfg.stages);
+  }
+  if (Array.isArray(branchCfg?.sharedStages)) {
+    validateAndSanitizeTerraformStages(branchCfg.sharedStages);
+  }
+  if (branchCfg?.branchConfigs && typeof branchCfg.branchConfigs === 'object') {
+    for (const bVal of Object.values(branchCfg.branchConfigs) as any[]) {
+      if (!bVal || typeof bVal !== 'object') continue;
+      sanitizeTerraformInfraDefaults(bVal);
+      if (Array.isArray(bVal.stages)) {
+        validateAndSanitizeTerraformStages(bVal.stages);
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1522,6 +1738,94 @@ async function createApp() {
       }
     });
 
+    app.get('/api/github/terraform-vars', requireActiveSubscription, async (req: AuthedRequest, res, next) => {
+      try {
+        const connId = String(req.query.connection_id || '').trim();
+        const repoUrl = String(req.query.repo_url || '').trim();
+        const branch = String(req.query.branch || 'main').trim();
+        const normWorkDir = normalizeTfWorkingDir(req.query.working_directory ?? '.');
+
+        if (!repoUrl) {
+          throw new HttpError(400, 'Repository URL is required to scan Terraform variable files.');
+        }
+        if (!branch || branch.length > 200 || branch.includes('..') || /[\r\n\0]/.test(branch)) {
+          throw new HttpError(400, 'Invalid branch name.');
+        }
+
+        const { owner, repo } = parseGitHubOwnerRepo(repoUrl);
+        let token = '';
+        if (connId) {
+          token = getConnectionToken(req.activeSub!.id, connId).token;
+        }
+
+        const treeRes = await githubFetch(
+          `/repos/${owner}/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
+          token
+        );
+        if (!treeRes.ok) {
+          if (treeRes.status === 404) {
+            throw new HttpError(
+              404,
+              `Repository "${owner}/${repo}" or branch "${branch}" not found (verify GitHub connection permissions for private repositories).`
+            );
+          }
+          throw new HttpError(
+            400,
+            treeRes.json?.message || `Unable to scan repository files (${treeRes.status}).`
+          );
+        }
+
+        const treeEntries = Array.isArray(treeRes.json?.tree) ? treeRes.json.tree : [];
+        const prefix = normWorkDir ? `${normWorkDir}/` : '';
+        const autoLoadedFiles: string[] = [];
+        const optionalVarFiles: string[] = [];
+
+        for (const entry of treeEntries) {
+          if (entry?.type !== 'blob' || typeof entry?.path !== 'string') continue;
+          const fullPath = String(entry.path);
+          if (prefix && !fullPath.startsWith(prefix)) continue;
+          const relPath = prefix ? fullPath.slice(prefix.length) : fullPath;
+          if (!relPath || relPath.split('/').includes('.terraform')) continue;
+          const lower = relPath.toLowerCase();
+          if (!lower.endsWith('.tfvars') && !lower.endsWith('.tfvars.json')) continue;
+
+          try {
+            const safeRel = validateTfVarFilePathServer(relPath);
+            if (isAutoLoadedTfVarFileServer(safeRel)) {
+              autoLoadedFiles.push(safeRel);
+            } else {
+              optionalVarFiles.push(safeRel);
+            }
+          } catch {
+            // Skip paths with unsafe characters rather than exposing invalid filenames
+          }
+        }
+
+        autoLoadedFiles.sort((a, b) => {
+          const rank = (f: string) => {
+            const l = f.toLowerCase();
+            if (l === 'terraform.tfvars') return 0;
+            if (l === 'terraform.tfvars.json') return 1;
+            return 2;
+          };
+          const diff = rank(a) - rank(b);
+          return diff !== 0 ? diff : a.localeCompare(b);
+        });
+        optionalVarFiles.sort((a, b) => a.localeCompare(b));
+
+        res.json({
+          repository: `${owner}/${repo}`,
+          branch,
+          working_directory: normWorkDir || '.',
+          auto_loaded_files: autoLoadedFiles,
+          optional_var_files: optionalVarFiles,
+          truncated: Boolean(treeRes.json?.truncated),
+        });
+      } catch (err) {
+        next(err);
+      }
+    });
+
     // ---------------- Pipelines & Pipeline Tasks ----------------
     function formatPipelineRow(row: any, latestTaskId?: string | null) {
       return {
@@ -1759,6 +2063,7 @@ async function createApp() {
       try {
         const subId = req.activeSub!.id;
         const body = req.body || {};
+        validateAndSanitizeTerraformPipelinePayload(body);
         const pipelineId = makeId('pip');
         const taskId = makeId('ptask');
         const ts = nowIso();
@@ -1834,6 +2139,7 @@ async function createApp() {
         if (!pRow) throw new HttpError(404, 'Pipeline not found.');
 
         const body = req.body || {};
+        validateAndSanitizeTerraformPipelinePayload(body);
         const ts = nowIso();
         const taskId = makeId('ptask');
 
@@ -3937,47 +4243,62 @@ async function createApp() {
       );
     });
 
-    app.post('/api/stage-templates', requireActiveSubscription, (req: AuthedRequest, res) => {
-      const b = req.body || {};
-      const id = makeId('tpl');
-      const ts = nowIso();
-      const ident = String(b.identifier || slugify(b.name || 'template'));
-      db.prepare(
-        `INSERT INTO stage_templates (id, subscription_id, name, identifier, description, application_type, infra_provider, stages_json, is_built_in, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
-      ).run(
-        id,
-        req.activeSub!.id,
-        String(b.name || 'Stage Template'),
-        ident,
-        String(b.description || ''),
-        String(b.application_type || 'WebApplication'),
-        b.infra_provider || null,
-        JSON.stringify(b.stages || []),
-        ts,
-        ts
-      );
-      res.status(201).json({
-        id,
-        name: String(b.name || 'Stage Template'),
-        identifier: ident,
-        description: String(b.description || ''),
-        applicationType: String(b.application_type || 'WebApplication'),
-        infraProvider: b.infra_provider || null,
-        stages: b.stages || [],
-        isBuiltIn: false,
-        createdAt: ts,
-        updatedAt: ts,
-      });
+    app.post('/api/stage-templates', requireActiveSubscription, (req: AuthedRequest, res, next) => {
+      try {
+        const b = req.body || {};
+        const appType = String(b.application_type || 'WebApplication');
+        const infraProv = b.infra_provider || (appType === 'Infrastructure' ? 'Terraform' : null);
+        if (appType === 'Infrastructure' && infraProv === 'Terraform' && Array.isArray(b.stages)) {
+          validateAndSanitizeTerraformStages(b.stages);
+        }
+        const id = makeId('tpl');
+        const ts = nowIso();
+        const ident = String(b.identifier || slugify(b.name || 'template'));
+        db.prepare(
+          `INSERT INTO stage_templates (id, subscription_id, name, identifier, description, application_type, infra_provider, stages_json, is_built_in, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+        ).run(
+          id,
+          req.activeSub!.id,
+          String(b.name || 'Stage Template'),
+          ident,
+          String(b.description || ''),
+          appType,
+          b.infra_provider || null,
+          JSON.stringify(b.stages || []),
+          ts,
+          ts
+        );
+        res.status(201).json({
+          id,
+          name: String(b.name || 'Stage Template'),
+          identifier: ident,
+          description: String(b.description || ''),
+          applicationType: appType,
+          infraProvider: b.infra_provider || null,
+          stages: b.stages || [],
+          isBuiltIn: false,
+          createdAt: ts,
+          updatedAt: ts,
+        });
+      } catch (err) {
+        next(err);
+      }
     });
 
     app.put('/api/stage-templates/:templateId', requireActiveSubscription, (req: AuthedRequest, res, next) => {
-      const b = req.body || {};
-      const ts = nowIso();
-      const existing = db
-        .prepare('SELECT * FROM stage_templates WHERE id = ? AND subscription_id = ?')
-        .get(req.params.templateId, req.activeSub!.id) as any;
-      if (!existing) return next(new HttpError(404, 'Stage template not found.'));
+      try {
+        const b = req.body || {};
+        const ts = nowIso();
+        const existing = db
+          .prepare('SELECT * FROM stage_templates WHERE id = ? AND subscription_id = ?')
+          .get(req.params.templateId, req.activeSub!.id) as any;
+        if (!existing) return next(new HttpError(404, 'Stage template not found.'));
+        const appType = String(b.application_type || existing.application_type);
+        const infraProv = b.infra_provider ?? existing.infra_provider ?? (appType === 'Infrastructure' ? 'Terraform' : null);
+        if (appType === 'Infrastructure' && infraProv === 'Terraform' && Array.isArray(b.stages)) {
+          validateAndSanitizeTerraformStages(b.stages);
+        }
       db.prepare(
         `UPDATE stage_templates SET name = ?, identifier = ?, description = ?, application_type = ?, infra_provider = ?, stages_json = ?, updated_at = ?
          WHERE id = ? AND subscription_id = ?`
@@ -4004,6 +4325,9 @@ async function createApp() {
         createdAt: existing.created_at,
         updatedAt: ts,
       });
+      } catch (err) {
+        next(err);
+      }
     });
 
     app.delete('/api/stage-templates/:templateId', requireActiveSubscription, (req: AuthedRequest, res, next) => {
