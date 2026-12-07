@@ -115,6 +115,7 @@ export const MultibranchWizardFlow: React.FC<MultibranchWizardProps> = ({
   const [awsSecretAccessKey, setAwsSecretAccessKey] = useState('');
   const [showAwsSecretKey, setShowAwsSecretKey] = useState(false);
   const [awsCredIdTouched, setAwsCredIdTouched] = useState(false);
+  const [savingAwsCreds, setSavingAwsCreds] = useState(false);
 
   const gitConnectors = useMemo(
     () => connectors.filter((c) => ['GitHub', 'GitLab', 'Bitbucket'].includes(c.type)),
@@ -420,7 +421,7 @@ export const MultibranchWizardFlow: React.FC<MultibranchWizardProps> = ({
     });
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     if (!name.trim()) {
@@ -451,6 +452,7 @@ export const MultibranchWizardFlow: React.FC<MultibranchWizardProps> = ({
           : (activeAwsDefaults.awsCredentialsId || '').trim() || 'aws-prod-credentials';
       const effectiveRegion = (activeAwsDefaults.awsRegion || '').trim() || 'us-east-1';
       let effectiveConnectorRef = activeAwsDefaults.awsConnectorRef || '';
+      let effectiveAwsSecretRef = activeAwsDefaults.awsSecretRef;
 
       if (awsCredSource === 'access_key') {
         if (!awsAccessKeyId.trim() || !awsSecretAccessKey.trim()) {
@@ -459,6 +461,45 @@ export const MultibranchWizardFlow: React.FC<MultibranchWizardProps> = ({
           );
           return;
         }
+        setSavingAwsCreds(true);
+        try {
+          const awsRes = await apiRequest<{
+            status: string;
+            credentials_id: string;
+            credential_reference: string;
+            masked_access_key: string;
+            jenkins_synced: boolean;
+            message: string;
+          }>('/api/credentials/aws', {
+            method: 'POST',
+            body: JSON.stringify({
+              credentials_id: effectiveCredId,
+              access_key_id: awsAccessKeyId.trim(),
+              secret_access_key: awsSecretAccessKey.trim(),
+              region: effectiveRegion,
+              description: `AWS IAM credentials for pipeline ${name.trim()}`,
+              sync_to_jenkins: true,
+            }),
+          });
+          effectiveAwsSecretRef = awsRes.credential_reference;
+          addToast({
+            type: awsRes.jenkins_synced ? 'success' : 'info',
+            title: awsRes.jenkins_synced
+              ? 'AWS Credentials Created in Jenkins'
+              : 'AWS Credentials Encrypted in Vault',
+            description: awsRes.message,
+          });
+        } catch (err: any) {
+          setSavingAwsCreds(false);
+          setError(
+            err?.message ||
+              'Failed to create AWS credentials in Jenkins. Verify Jenkins connectivity or credentials.'
+          );
+          return;
+        } finally {
+          setSavingAwsCreds(false);
+        }
+
         const nowIso = new Date().toISOString();
         const secretIdentifier = `${slugifyIdentifier(effectiveCredId)}_aws_secret`;
         const connIdentifier = slugifyIdentifier(`${name.trim()}_aws`);
@@ -493,6 +534,7 @@ export const MultibranchWizardFlow: React.FC<MultibranchWizardProps> = ({
             jenkinsCredentialsId: effectiveCredId,
             accessKeyRef: `<+secrets.getValue("${secretIdentifier}_access_key")>`,
             secretKeyRef: `<+secrets.getValue("${secretIdentifier}")>`,
+            ...(effectiveAwsSecretRef ? { backendSecretRef: effectiveAwsSecretRef } : {}),
           },
           createdAt: nowIso,
         };
@@ -508,6 +550,7 @@ export const MultibranchWizardFlow: React.FC<MultibranchWizardProps> = ({
             : ('jenkins_aws_credentials' as const),
         awsConnectorRef: effectiveConnectorRef,
         awsCredentialsId: effectiveCredId,
+        ...(effectiveAwsSecretRef ? { awsSecretRef: effectiveAwsSecretRef } : {}),
         awsRegion: effectiveRegion,
       };
       const syncedBranchConfigs: Record<string, BranchBuildConfig> = {};
@@ -518,6 +561,7 @@ export const MultibranchWizardFlow: React.FC<MultibranchWizardProps> = ({
           awsAuthMode: nextAws.awsAuthMode,
           awsConnectorRef: nextAws.awsConnectorRef,
           awsCredentialsId: nextAws.awsCredentialsId,
+          ...(nextAws.awsSecretRef ? { awsSecretRef: nextAws.awsSecretRef } : {}),
           awsRegion: nextAws.awsRegion,
         };
       });
@@ -1526,10 +1570,11 @@ export const MultibranchWizardFlow: React.FC<MultibranchWizardProps> = ({
 
           <button
             type="submit"
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#0278D5] hover:bg-[#008CEB] text-xs font-semibold text-white cursor-pointer"
+            disabled={savingAwsCreds}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#0278D5] hover:bg-[#008CEB] disabled:opacity-60 text-xs font-semibold text-white cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
-            <span>Create Pipeline</span>
+            <span>{savingAwsCreds ? 'Syncing AWS Credentials...' : 'Create Pipeline'}</span>
           </button>
         </div>
       </div>

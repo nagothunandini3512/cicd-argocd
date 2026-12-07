@@ -379,6 +379,142 @@ def _resolve_inline_command(
             },
         )
 
+    if stype in (
+        "TerraformInit",
+        "TerraformFormat",
+        "TerraformValidate",
+        "TerraformPlan",
+        "TerraformApply",
+        "TerraformDestroy",
+    ):
+        infra_defs = (
+            pipeline_cfg.get("infraAwsDefaults")
+            or (pipeline_cfg.get("multibranchConfig") or {}).get("infraAwsDefaults")
+            or {}
+        )
+        work_dir = (
+            c.get("workingDirectory")
+            or branch_cfg.get("workingDirectory")
+            or infra_defs.get("workingDirectory")
+            or "."
+        )
+        work_dir = str(work_dir).strip().rstrip("/") or "."
+        plan_out = str(
+            c.get("planOutFile")
+            or branch_cfg.get("planOutFile")
+            or infra_defs.get("planOutFile")
+            or "tfplan"
+        ).strip() or "tfplan"
+
+        if stype == "TerraformInit":
+            backend_cfg = str(c.get("backendConfig") or "").strip()
+            return _render_template(
+                tmpl,
+                {
+                    "WORKING_DIRECTORY": work_dir,
+                    "BACKEND_CONFIG_FLAG": f"-backend-config={backend_cfg}" if backend_cfg else "",
+                },
+            )
+        if stype == "TerraformFormat":
+            flags = []
+            if c.get("fmtCheckOnly") is not False:
+                flags.append("-check")
+            if c.get("fmtRecursive") is not False:
+                flags.append("-recursive")
+            return _render_template(
+                tmpl,
+                {"WORKING_DIRECTORY": work_dir, "FMT_FLAGS": " ".join(flags)},
+            )
+        if stype == "TerraformValidate":
+            return _render_template(tmpl, {"WORKING_DIRECTORY": work_dir})
+        if stype == "TerraformPlan":
+            selected_files = c.get("selectedVarFiles")
+            if selected_files is None:
+                selected_files = branch_cfg.get("selectedVarFiles")
+            if selected_files is None:
+                selected_files = infra_defs.get("selectedVarFiles")
+            var_files: List[str] = []
+            if isinstance(selected_files, list):
+                for vf in selected_files:
+                    v = str(vf or "").strip().lstrip("./")
+                    if v and v not in var_files:
+                        var_files.append(v)
+            else:
+                vmode = c.get("varFileMode") or branch_cfg.get("varFileMode") or infra_defs.get("varFileMode")
+                vsingle = str(c.get("varFile") or branch_cfg.get("varFile") or infra_defs.get("varFile") or "").strip().lstrip("./")
+                if vmode == "always" and vsingle:
+                    var_files.append(vsingle)
+
+            var_args = [f'-var-file="{vf}"' for vf in var_files]
+            runtime_vars = c.get("runtimeVars")
+            if runtime_vars is None:
+                runtime_vars = branch_cfg.get("runtimeVars")
+            if runtime_vars is None:
+                runtime_vars = infra_defs.get("runtimeVars")
+            if isinstance(runtime_vars, list):
+                for rv in runtime_vars:
+                    if not isinstance(rv, dict):
+                        continue
+                    rkey = str(rv.get("key") or "").strip()
+                    if not rkey or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", rkey):
+                        continue
+                    if rv.get("isSecret"):
+                        continue
+                    rval = str(rv.get("value") if rv.get("value") is not None else "")
+                    quoted_val = "'" + f"{rkey}={rval}".replace("'", "'\''") + "'"
+                    var_args.append(f"-var {quoted_val}")
+
+            return re.sub(
+                r"[ \t]{2,}",
+                " ",
+                f"terraform -chdir={work_dir} plan -input=false {' '.join(var_args)} -out={plan_out}",
+            ).strip()
+        if stype == "TerraformApply":
+            auto_flag = "-auto-approve" if c.get("autoApprove") is not False else ""
+            return re.sub(
+                r"[ \t]{2,}",
+                " ",
+                f"terraform -chdir={work_dir} apply -input=false {auto_flag} {plan_out}",
+            ).strip()
+        if stype == "TerraformDestroy":
+            auto_flag = "-auto-approve" if c.get("autoApprove") else ""
+            selected_files = c.get("selectedVarFiles")
+            if selected_files is None:
+                selected_files = branch_cfg.get("selectedVarFiles")
+            if selected_files is None:
+                selected_files = infra_defs.get("selectedVarFiles")
+            var_files = []
+            if isinstance(selected_files, list):
+                for vf in selected_files:
+                    v = str(vf or "").strip().lstrip("./")
+                    if v and v not in var_files:
+                        var_files.append(v)
+            var_file_flag = " ".join(f'-var-file="{vf}"' for vf in var_files)
+            return re.sub(
+                r"[ \t]{2,}",
+                " ",
+                f"terraform -chdir={work_dir} destroy -input=false {auto_flag} {var_file_flag}",
+            ).strip()
+
+    if stype == "IaCSecurityScanning":
+        infra_defs = (
+            pipeline_cfg.get("infraAwsDefaults")
+            or (pipeline_cfg.get("multibranchConfig") or {}).get("infraAwsDefaults")
+            or {}
+        )
+        scanner = str(c.get("iacScanner") or "tfsec").strip().lower()
+        src_dir = str(
+            c.get("sourceDirectory")
+            or branch_cfg.get("workingDirectory")
+            or infra_defs.get("workingDirectory")
+            or "."
+        ).strip() or "."
+        if scanner == "trivy-config":
+            return f"trivy config {src_dir}"
+        if scanner == "tfsec":
+            return f"if command -v tfsec >/dev/null 2>&1; then tfsec {src_dir}; else trivy config {src_dir}; fi"
+        return f"{scanner} {src_dir}"
+
     return _render_template(
         tmpl,
         {k.upper(): str(v) for k, v in c.items() if v is not None},
@@ -554,9 +690,32 @@ def _render_step_lines(
         "CloudFormationDeploy",
         "CloudFormationDelete",
     )
+    infra_defs = pipeline_cfg.get("infraAwsDefaults") or (pipeline_cfg.get("multibranchConfig") or {}).get("infraAwsDefaults") or {}
+    cred_bindings: List[str] = []
+    if stype == "TerraformPlan":
+        runtime_vars = c.get("runtimeVars")
+        if runtime_vars is None:
+            runtime_vars = branch_cfg.get("runtimeVars")
+        if runtime_vars is None:
+            runtime_vars = infra_defs.get("runtimeVars")
+        if isinstance(runtime_vars, list):
+            for rv in runtime_vars:
+                if not isinstance(rv, dict) or not rv.get("isSecret"):
+                    continue
+                rkey = str(rv.get("key") or "").strip()
+                if not rkey or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", rkey):
+                    continue
+                raw_ref = str(rv.get("credentialRef") or rv.get("value") or "").strip()
+                norm_ref = _normalize_jenkins_credential_id(raw_ref)
+                if norm_ref:
+                    cred_bindings.append(
+                        f"string(credentialsId: '{_escape_single(norm_ref)}', variable: 'TF_VAR_{_escape_single(rkey)}')"
+                    )
+        if cred_bindings:
+            sh_line = f"sh '''\n  set +x\n  {_escape_single(raw_cmd)}\n'''"
+
     wrapped: List[str] = [sh_line]
     if requires_aws:
-        infra_defs = pipeline_cfg.get("infraAwsDefaults") or (pipeline_cfg.get("multibranchConfig") or {}).get("infraAwsDefaults") or {}
         aws_auth_mode = c.get("awsAuthMode") or branch_cfg.get("awsAuthMode") or infra_defs.get("awsAuthMode") or "jenkins_aws_credentials"
         aws_cred_id = _normalize_jenkins_credential_id(
             c.get("awsCredentialsId")
@@ -567,11 +726,29 @@ def _render_step_lines(
             or infra_defs.get("awsConnectorRef")
         )
         if aws_auth_mode != "iam_instance_role" and aws_cred_id:
-            wrapped = [
-                f"withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: '{_escape_single(aws_cred_id)}', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY']]) {{",
-                *[f"  {line}" for line in wrapped],
-                "}",
-            ]
+            cred_bindings.insert(
+                0,
+                f"[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: '{_escape_single(aws_cred_id)}', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY']",
+            )
+    if cred_bindings:
+        wrapped = [
+            f"withCredentials([{', '.join(cred_bindings)}]) {{",
+            *[f"  {line}" for line in wrapped],
+            "}",
+        ]
+
+    if stype in ("TerraformInit", "TerraformFormat", "TerraformValidate", "TerraformPlan", "TerraformApply", "TerraformDestroy"):
+        wrapped = [
+            "container('terraform') {",
+            *[f"  {line}" for line in wrapped],
+            "}",
+        ]
+    elif stype == "IaCSecurityScanning":
+        scanner = (c.get("iacScanner") or "tfsec").lower()
+        if scanner == "checkov":
+            wrapped = ["container('checkov') {", *[f"  {line}" for line in wrapped], "}"]
+        elif scanner in ("trivy-config", "tfsec"):
+            wrapped = ["container('trivy') {", *[f"  {line}" for line in wrapped], "}"]
 
     return wrapped
 
@@ -599,25 +776,90 @@ def generate_jenkinsfile_for_branch(
         for st in stages
         for st_s in (st.get("steps") or [])
     )
-    agent_lines = [
-        "  agent {",
-        "    kubernetes {",
-        "      yaml '''",
-        "apiVersion: v1",
-        "kind: Pod",
-        "spec:",
-        "  containers:",
-        "    - name: kaniko",
-        "      image: gcr.io/kaniko-project/executor:debug",
-        "      command:",
-        "        - /busybox/sh",
-        "        - -c",
-        '        - "mkdir -p /bin && ln -sf /busybox/* /bin/ && while true; do /busybox/sleep 3600; done"',
-        "      tty: true",
-        "'''",
-        "    }",
-        "  }",
-    ] if uses_docker else ["  agent any"]
+    uses_terraform = (
+        pipeline_cfg.get("applicationType") == "Infrastructure"
+        and (branch_cfg.get("infraProvider") or pipeline_cfg.get("infraProvider") or mb.get("infraProvider") or "Terraform") == "Terraform"
+    ) or any(
+        st_s.get("enabled") is not False and st_s.get("type") in ("TerraformInit", "TerraformFormat", "TerraformValidate", "TerraformPlan", "TerraformApply", "TerraformDestroy")
+        for st in stages
+        for st_s in (st.get("steps") or [])
+    )
+    uses_tf_trivy = any(
+        st_s.get("enabled") is not False and (
+            st_s.get("type") in ("TrivyFSScan", "TrivyImageScan")
+            or (st_s.get("type") == "IaCSecurityScanning" and ((st_s.get("config") or {}).get("iacScanner") or "tfsec").lower() in ("tfsec", "trivy-config"))
+        )
+        for st in stages
+        for st_s in (st.get("steps") or [])
+    )
+    uses_tf_checkov = any(
+        st_s.get("enabled") is not False and st_s.get("type") == "IaCSecurityScanning" and ((st_s.get("config") or {}).get("iacScanner") or "").lower() == "checkov"
+        for st in stages
+        for st_s in (st.get("steps") or [])
+    )
+    if uses_terraform:
+        tf_containers = [
+            "    - name: terraform",
+            "      image: hashicorp/terraform:1.9",
+            "      command:",
+            "        - /bin/sh",
+            "        - -c",
+            '        - "sleep 8640000"',
+            "      tty: true",
+        ]
+        if uses_tf_trivy:
+            tf_containers.extend([
+                "    - name: trivy",
+                "      image: aquasec/trivy:latest",
+                "      command:",
+                "        - sleep",
+                '        - "8640000"',
+                "      tty: true",
+            ])
+        if uses_tf_checkov:
+            tf_containers.extend([
+                "    - name: checkov",
+                "      image: bridgecrew/checkov:latest",
+                "      command:",
+                "        - sleep",
+                '        - "8640000"',
+                "      tty: true",
+            ])
+        agent_lines = [
+            "  agent {",
+            "    kubernetes {",
+            "      yaml '''",
+            "apiVersion: v1",
+            "kind: Pod",
+            "spec:",
+            "  containers:",
+            *tf_containers,
+            "'''",
+            "    }",
+            "  }",
+        ]
+    elif uses_docker:
+        agent_lines = [
+            "  agent {",
+            "    kubernetes {",
+            "      yaml '''",
+            "apiVersion: v1",
+            "kind: Pod",
+            "spec:",
+            "  containers:",
+            "    - name: kaniko",
+            "      image: gcr.io/kaniko-project/executor:debug",
+            "      command:",
+            "        - /busybox/sh",
+            "        - -c",
+            '        - "mkdir -p /bin && ln -sf /busybox/* /bin/ && while true; do /busybox/sleep 3600; done"',
+            "      tty: true",
+            "'''",
+            "    }",
+            "  }",
+        ]
+    else:
+        agent_lines = ["  agent any"]
 
     active_steps = [
         st_step

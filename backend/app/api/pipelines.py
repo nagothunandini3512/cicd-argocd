@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from datetime import datetime, timezone
 from typing import List, Optional
 
@@ -27,7 +28,7 @@ from app.schemas.pipeline import (
     RunPipelineRequest,
 )
 from app.security import get_current_user, require_active_subscription
-from app.services.credential_service import retrieve_secret
+from app.services.credential_service import retrieve_secret, store_secret
 from app.services.github_service import delete_repository_webhook, parse_github_owner_repo
 from app.services.instance_resolver import resolve_jenkins_instance
 from app.services.jenkins_service import JenkinsClient
@@ -435,3 +436,100 @@ async def stream_pipeline_task_events(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+class AwsCredentialSyncRequest(BaseModel):
+    credentials_id: str
+    access_key_id: str
+    secret_access_key: str
+    region: str = "us-east-1"
+    description: str = ""
+    sync_to_jenkins: bool = True
+
+
+def _mask_access_key(val: str) -> str:
+    cleaned = (val or "").strip()
+    if len(cleaned) <= 4:
+        return "••••••••"
+    return f"{'•' * 12}{cleaned[-4:]}"
+
+
+@router.post("/api/credentials/aws", status_code=status.HTTP_201_CREATED)
+def sync_aws_credentials_to_jenkins(
+    req: AwsCredentialSyncRequest,
+    sub: Subscription = Depends(require_active_subscription),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    cred_id = (req.credentials_id or "").strip()
+    access_key = (req.access_key_id or "").strip()
+    secret_key = (req.secret_access_key or "").strip()
+    region = (req.region or "us-east-1").strip() or "us-east-1"
+
+    if not re.match(r"^[A-Za-z0-9_.-]{2,64}$", cred_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Jenkins AWS Credentials ID must be 2-64 characters using letters, numbers, dots, underscores, or hyphens.",
+        )
+    if not access_key or not secret_key:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Both AWS Access Key ID and AWS Secret Access Key are required.",
+        )
+
+    masked_ak = _mask_access_key(access_key)
+    secret_ref = store_secret(
+        db,
+        sub.id,
+        "aws_iam_credentials",
+        {
+            "credentials_id": cred_id,
+            "access_key_id": access_key,
+            "secret_access_key": secret_key,
+            "region": region,
+        },
+        metadata={"credentials_id": cred_id, "region": region, "masked_access_key": masked_ak},
+    )
+
+    jenkins_synced = False
+    plugin_installed = False
+    jenkins_action = None
+    message = "Encrypted AWS credentials saved to vault."
+
+    if req.sync_to_jenkins:
+        j_cfg = resolve_jenkins_instance(db, sub.id)
+        sync_res = JenkinsClient(j_cfg).ensure_aws_credentials(
+            credential_id=cred_id,
+            access_key=access_key,
+            secret_key=secret_key,
+            description=(req.description or "").strip() or f"AWS IAM credentials ({region})",
+        )
+        jenkins_synced = True
+        plugin_installed = True
+        jenkins_action = sync_res.get("action")
+        message = f"AWS credentials '{cred_id}' {jenkins_action} in Jenkins (aws-credentials plugin active)."
+
+    db.add(
+        AuditLog(
+            subscription_id=sub.id,
+            user_id=user.id,
+            actor=user.username,
+            category="Credentials",
+            action=f"Configured AWS Jenkins credential '{cred_id}'",
+            target=cred_id,
+            outcome="Allowed",
+            details=f"region={region}, accessKey={masked_ak}, jenkinsSynced={jenkins_synced}",
+        )
+    )
+    db.commit()
+
+    return {
+        "status": "synced" if jenkins_synced else "stored",
+        "credentials_id": cred_id,
+        "credential_reference": secret_ref,
+        "region": region,
+        "masked_access_key": masked_ak,
+        "plugin_installed": plugin_installed,
+        "jenkins_synced": jenkins_synced,
+        "jenkins_action": jenkins_action,
+        "message": message,
+    }

@@ -3,6 +3,8 @@ import { CheckCircle2, Loader2, PlugZap, ShieldCheck, X } from 'lucide-react';
 import { Connector, ConnectorType } from '../types/cicd';
 import { createId, slugifyIdentifier } from '../utils/formatters';
 import { getTenantNexusBaseUrl } from '../utils/nexusUrl';
+import { apiRequest } from '../services/apiClient';
+import { useApp } from '../context/AppContext';
 
 interface ConnectorWizardProps {
   initialConnector?: Connector | null;
@@ -40,7 +42,9 @@ export const ConnectorWizard: React.FC<ConnectorWizardProps> = ({
       repoAccess: 'All Repositories',
     }
   );
+  const { addToast } = useApp();
   const [testing, setTesting] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [testResult, setTestResult] = useState<'idle' | 'success'>('idle');
   const [error, setError] = useState('');
 
@@ -75,14 +79,61 @@ export const ConnectorWizard: React.FC<ConnectorWizardProps> = ({
     }, 800);
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    setError('');
     if (!name.trim()) {
       setError('Connector name is required.');
       return;
     }
-    // Never store raw secret text in plain text config
+
     const sanitizedConfig = { ...config };
+
+    if (
+      type === 'AWS' &&
+      config.authMethod === 'AccessKey' &&
+      config.accessKeyId?.trim() &&
+      config.secretKey?.trim() &&
+      !config.secretKey.startsWith('<+secrets')
+    ) {
+      const credId = (config.jenkinsCredentialsId || '').trim() || slugifyIdentifier(name).replace(/_/g, '-');
+      setSaving(true);
+      try {
+        const res = await apiRequest<{
+          credentials_id: string;
+          credential_reference: string;
+          jenkins_synced: boolean;
+          message: string;
+        }>('/api/credentials/aws', {
+          method: 'POST',
+          body: JSON.stringify({
+            credentials_id: credId,
+            access_key_id: config.accessKeyId.trim(),
+            secret_access_key: config.secretKey.trim(),
+            region: config.region || 'us-east-1',
+            description: `AWS connector ${name.trim()}`,
+            sync_to_jenkins: true,
+          }),
+        });
+        sanitizedConfig.jenkinsCredentialsId = res.credentials_id;
+        sanitizedConfig.backendSecretRef = res.credential_reference;
+        sanitizedConfig.accessKeyId = `<+secrets.getValue("${slugifyIdentifier(name)}_access_key")>`;
+        sanitizedConfig.secretKey = `<+secrets.getValue("${slugifyIdentifier(name)}_secret")>`;
+        addToast({
+          type: res.jenkins_synced ? 'success' : 'info',
+          title: res.jenkins_synced ? 'AWS Credentials Synced to Jenkins' : 'AWS Credentials Saved',
+          description: res.message,
+        });
+      } catch (err: any) {
+        setSaving(false);
+        setError(err?.message || 'Failed to sync AWS credentials to Jenkins.');
+        return;
+      } finally {
+        setSaving(false);
+      }
+    }
+
+    // Never store raw secret text in plain text config
     Object.keys(sanitizedConfig).forEach((k) => {
       if (k.toLowerCase().includes('secret') || k.toLowerCase().includes('token') || k.toLowerCase().includes('password')) {
         if (sanitizedConfig[k] && !sanitizedConfig[k].startsWith('<+secrets')) {
@@ -487,9 +538,10 @@ export const ConnectorWizard: React.FC<ConnectorWizardProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 rounded-md bg-[#0278D5] hover:bg-[#008CEB] text-xs font-semibold text-white cursor-pointer"
+                  disabled={saving}
+                  className="px-4 py-2 rounded-md bg-[#0278D5] hover:bg-[#008CEB] disabled:opacity-60 text-xs font-semibold text-white cursor-pointer"
                 >
-                  Save Connector
+                  {saving ? 'Syncing Credentials...' : 'Save Connector'}
                 </button>
               </div>
             </div>

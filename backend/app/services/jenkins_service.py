@@ -1,4 +1,6 @@
 import json
+import time
+from xml.sax.saxutils import escape as xml_escape
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
@@ -74,10 +76,10 @@ class JenkinsClient:
                     headers={**crumbs, "Content-Type": "application/xml"},
                     content=f"""<com.cloudbees.plugins.credentials.impl.UsernamePasswordCredentialsImpl>
   <scope>GLOBAL</scope>
-  <id>{credential_id}</id>
-  <description>{description}</description>
-  <username>{username}</username>
-  <password>{secret}</password>
+  <id>{xml_escape(credential_id)}</id>
+  <description>{xml_escape(description)}</description>
+  <username>{xml_escape(username)}</username>
+  <password>{xml_escape(secret)}</password>
 </com.cloudbees.plugins.credentials.impl.UsernamePasswordCredentialsImpl>""",
                 )
                 if upd.status_code >= 400:
@@ -92,6 +94,134 @@ class JenkinsClient:
             )
             if resp.status_code >= 400:
                 self._raise_error(resp, "create_credential")
+
+    def has_plugin(self, short_name: str) -> bool:
+        with httpx.Client(timeout=settings.EXTERNAL_API_TIMEOUT_SECONDS) as client:
+            resp = client.get(
+                f"{self.base_url}/pluginManager/api/json",
+                params={"tree": "plugins[shortName,active,enabled]"},
+                auth=self.auth,
+            )
+            if resp.status_code >= 400:
+                self._raise_error(resp, f"has_plugin({short_name})")
+            plugins = (resp.json() or {}).get("plugins") or []
+            return any(
+                p.get("shortName") == short_name
+                and p.get("active", True) is not False
+                and p.get("enabled", True) is not False
+                for p in plugins
+            )
+
+    def ensure_plugin_installed(self, short_name: str, wait_seconds: int = 45) -> bool:
+        if self.has_plugin(short_name):
+            return False
+        with httpx.Client(timeout=settings.EXTERNAL_API_TIMEOUT_SECONDS) as client:
+            crumbs = self._get_crumb_headers(client)
+            resp = client.post(
+                f"{self.base_url}/pluginManager/installNecessaryPlugins",
+                auth=self.auth,
+                headers={**crumbs, "Content-Type": "text/xml; charset=utf-8"},
+                content=f'<jenkins><install plugin="{xml_escape(short_name)}@latest" /></jenkins>',
+            )
+            if resp.status_code >= 400:
+                self._raise_error(resp, f"install_plugin({short_name})")
+
+        restarted = False
+        attempts = max(1, wait_seconds // 3)
+        for attempt in range(attempts):
+            time.sleep(3)
+            try:
+                if self.has_plugin(short_name):
+                    return True
+                if not restarted and attempt >= 4:
+                    with httpx.Client(timeout=settings.EXTERNAL_API_TIMEOUT_SECONDS) as client:
+                        uj = client.get(
+                            f"{self.base_url}/updateCenter/api/json",
+                            params={"tree": "jobs[name,type,status[success]]"},
+                            auth=self.auth,
+                        )
+                        if uj.status_code == 200:
+                            jobs = (uj.json() or {}).get("jobs") or []
+                            needs_restart = any(
+                                short_name in str(j.get("name") or "")
+                                and isinstance(j.get("status"), dict)
+                                and j["status"].get("success") is True
+                                for j in jobs
+                            )
+                            if needs_restart:
+                                restarted = True
+                                rc = self._get_crumb_headers(client)
+                                client.post(
+                                    f"{self.base_url}/safeRestart",
+                                    auth=self.auth,
+                                    headers=rc,
+                                )
+            except Exception:
+                pass
+
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(
+                f"Jenkins plugin '{short_name}' installation was triggered but is not active yet. "
+                "Restart Jenkins or wait for plugin installation to finish and retry."
+            ),
+        )
+
+    def ensure_aws_credentials(
+        self,
+        credential_id: str,
+        access_key: str,
+        secret_key: str,
+        description: str = "",
+    ) -> Dict[str, Any]:
+        plugin_newly_installed = self.ensure_plugin_installed("aws-credentials")
+        desc = description or f"Managed AWS credential {credential_id}"
+        payload = {
+            "": "0",
+            "credentials": {
+                "scope": "GLOBAL",
+                "id": credential_id,
+                "accessKey": access_key,
+                "secretKey": secret_key,
+                "description": desc,
+                "iamRoleArn": "",
+                "iamMfaSerialNumber": "",
+                "$class": "com.cloudbees.jenkins.plugins.awscredentials.AWSCredentialsImpl",
+            },
+        }
+        with httpx.Client(timeout=settings.EXTERNAL_API_TIMEOUT_SECONDS) as client:
+            crumbs = self._get_crumb_headers(client)
+            encoded_id = quote(credential_id, safe="")
+            check = client.get(
+                f"{self.base_url}/credentials/store/system/domain/_/credential/{encoded_id}/api/json",
+                auth=self.auth,
+            )
+            if check.status_code == 200:
+                upd = client.post(
+                    f"{self.base_url}/credentials/store/system/domain/_/credential/{encoded_id}/config.xml",
+                    auth=self.auth,
+                    headers={**crumbs, "Content-Type": "application/xml; charset=utf-8"},
+                    content=f"""<com.cloudbees.jenkins.plugins.awscredentials.AWSCredentialsImpl>
+  <scope>GLOBAL</scope>
+  <id>{xml_escape(credential_id)}</id>
+  <description>{xml_escape(desc)}</description>
+  <accessKey>{xml_escape(access_key)}</accessKey>
+  <secretKey>{xml_escape(secret_key)}</secretKey>
+</com.cloudbees.plugins.awscredentials.AWSCredentialsImpl>""",
+                )
+                if upd.status_code >= 400:
+                    self._raise_error(upd, "update_aws_credential")
+                return {"action": "updated", "plugin_newly_installed": plugin_newly_installed}
+
+            resp = client.post(
+                f"{self.base_url}/credentials/store/system/domain/_/createCredentials",
+                auth=self.auth,
+                headers=crumbs,
+                data={"json": json.dumps(payload)},
+            )
+            if resp.status_code >= 400:
+                self._raise_error(resp, "create_aws_credential")
+            return {"action": "created", "plugin_newly_installed": plugin_newly_installed}
 
     def job_exists(self, job_name: str) -> bool:
         with httpx.Client(timeout=settings.EXTERNAL_API_TIMEOUT_SECONDS) as client:

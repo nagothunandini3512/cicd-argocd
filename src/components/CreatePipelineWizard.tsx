@@ -133,6 +133,7 @@ export const CreatePipelineWizard: React.FC = () => {
   const [awsSecretAccessKey, setAwsSecretAccessKey] = useState('');
   const [showAwsSecretKey, setShowAwsSecretKey] = useState(false);
   const [awsRegion, setAwsRegion] = useState(defaultAwsConn?.config?.region || 'us-east-1');
+  const [savingAwsCreds, setSavingAwsCreds] = useState(false);
 
   const [tfWorkingDir, setTfWorkingDir] = useState('terraform/prod');
   const [tfVarFileMode, setTfVarFileMode] = useState<'none' | 'always' | 'if-available'>(
@@ -332,8 +333,9 @@ export const CreatePipelineWizard: React.FC = () => {
     setError('');
   };
 
-  const handleCreateSingleBranch = (e: React.FormEvent) => {
+  const handleCreateSingleBranch = async (e: React.FormEvent) => {
     e.preventDefault();
+    setError('');
     if (!name.trim()) {
       setError('Pipeline Name is required.');
       return;
@@ -372,12 +374,52 @@ export const CreatePipelineWizard: React.FC = () => {
     const jfPath = jenkinsfilePath.trim() || 'Jenkinsfile';
 
     let effectiveAwsConnectorRef = awsConnectorRef;
+    let effectiveAwsSecretRef: string | undefined;
     const effectiveAwsCredentialsId = awsCredentialsId.trim() || 'aws-prod-credentials';
     const effectiveAwsRegion = awsRegion.trim() || 'us-east-1';
     const effectiveAwsAuthMode: 'jenkins_aws_credentials' | 'iam_instance_role' =
       awsCredSource === 'iam_role' ? 'iam_instance_role' : 'jenkins_aws_credentials';
 
     if (applicationType === 'Infrastructure' && awsCredSource === 'access_key') {
+      setSavingAwsCreds(true);
+      try {
+        const awsRes = await apiRequest<{
+          status: string;
+          credentials_id: string;
+          credential_reference: string;
+          masked_access_key: string;
+          jenkins_synced: boolean;
+          message: string;
+        }>('/api/credentials/aws', {
+          method: 'POST',
+          body: JSON.stringify({
+            credentials_id: effectiveAwsCredentialsId,
+            access_key_id: awsAccessKeyId.trim(),
+            secret_access_key: awsSecretAccessKey.trim(),
+            region: effectiveAwsRegion,
+            description: `AWS IAM credentials for pipeline ${name.trim()}`,
+            sync_to_jenkins: true,
+          }),
+        });
+        effectiveAwsSecretRef = awsRes.credential_reference;
+        addToast({
+          type: awsRes.jenkins_synced ? 'success' : 'info',
+          title: awsRes.jenkins_synced
+            ? 'AWS Credentials Created in Jenkins'
+            : 'AWS Credentials Encrypted in Vault',
+          description: awsRes.message,
+        });
+      } catch (err: any) {
+        setSavingAwsCreds(false);
+        setError(
+          err?.message ||
+            'Failed to create AWS credentials in Jenkins. Verify Jenkins connectivity or credentials.'
+        );
+        return;
+      } finally {
+        setSavingAwsCreds(false);
+      }
+
       const secretIdentifier = `${slugifyIdentifier(effectiveAwsCredentialsId)}_aws_secret`;
       const connIdentifier = slugifyIdentifier(`${name.trim()}_aws`);
       const accessTail = awsAccessKeyId.trim().slice(-4);
@@ -411,6 +453,7 @@ export const CreatePipelineWizard: React.FC = () => {
           jenkinsCredentialsId: effectiveAwsCredentialsId,
           accessKeyRef: `<+secrets.getValue("${secretIdentifier}_access_key")>`,
           secretKeyRef: `<+secrets.getValue("${secretIdentifier}")>`,
+          ...(effectiveAwsSecretRef ? { backendSecretRef: effectiveAwsSecretRef } : {}),
         },
         createdAt: nowIso,
       };
@@ -424,6 +467,7 @@ export const CreatePipelineWizard: React.FC = () => {
             awsAuthMode: effectiveAwsAuthMode,
             awsConnectorRef: effectiveAwsConnectorRef,
             awsCredentialsId: effectiveAwsCredentialsId,
+            ...(effectiveAwsSecretRef ? { awsSecretRef: effectiveAwsSecretRef } : {}),
             awsRegion: effectiveAwsRegion,
             workingDirectory: tfWorkingDir.trim() || 'terraform/prod',
             varFileMode: tfVarFileMode,
@@ -1389,10 +1433,11 @@ export const CreatePipelineWizard: React.FC = () => {
               </button>
               <button
                 type="submit"
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#0278D5] hover:bg-[#008CEB] text-xs font-semibold text-white transition-colors cursor-pointer"
+                disabled={savingAwsCreds}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#0278D5] hover:bg-[#008CEB] disabled:opacity-60 text-xs font-semibold text-white transition-colors cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
-                <span>Open Pipeline Studio</span>
+                <span>{savingAwsCreds ? 'Syncing AWS Credentials...' : 'Open Pipeline Studio'}</span>
               </button>
             </div>
           </div>

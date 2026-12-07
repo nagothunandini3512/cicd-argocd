@@ -418,7 +418,25 @@ def execute_pipeline_creation(db: Session, task_id: str) -> None:
             secret=gh_token,
             description=f"GitHub SCM credential for {owner}/{repo}",
         )
-        _update_step(db, task, "configuring_credentials", "COMPLETED", f"Credential '{jenkins_cred_id}' synced")
+        pipe_cfg = pipeline.pipeline_configuration or {}
+        infra_defs = pipe_cfg.get("infraAwsDefaults") or (branch_cfg.get("infraAwsDefaults") if isinstance(branch_cfg, dict) else {}) or {}
+        aws_secret_ref = infra_defs.get("awsSecretRef")
+        aws_cred_id = infra_defs.get("awsCredentialsId")
+        aws_auth_mode = infra_defs.get("awsAuthMode") or "jenkins_aws_credentials"
+        cred_summary = f"Credential '{jenkins_cred_id}' synced"
+        if aws_auth_mode != "iam_instance_role" and aws_secret_ref and aws_cred_id:
+            aws_sec = retrieve_secret(db, sub.id, aws_secret_ref)
+            ak = (aws_sec.get("access_key_id") or "").strip()
+            sk = (aws_sec.get("secret_access_key") or "").strip()
+            if ak and sk:
+                jenkins_client.ensure_aws_credentials(
+                    credential_id=aws_cred_id,
+                    access_key=ak,
+                    secret_key=sk,
+                    description=f"AWS IAM credentials for {pipeline.pipeline_name}",
+                )
+                cred_summary += f" + AWS credential '{aws_cred_id}' synced"
+        _update_step(db, task, "configuring_credentials", "COMPLETED", cred_summary)
 
         # 7. Create/Update Jenkins job
         _update_step(db, task, "creating_jenkins_job", "RUNNING", f"Creating Jenkins job '{pipeline.jenkins_job_path}'")

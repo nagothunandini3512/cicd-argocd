@@ -12,6 +12,7 @@ controller:
     - sonar
     - job-dsl
     - credentials-binding
+    - aws-credentials
     - pipeline-stage-view
     - config-file-provider
     - maven-plugin
@@ -189,4 +190,26 @@ additionalAgents:
         privileged: false
         resources:
           requests: {cpu: 100m, memory: 2Gi}
+          limits: {memory: 2Gi}
+  terraform:
+    podName: terraform-agent
+    customJenkinsLabels: "terraform-agent"
+    additionalContainers:
+      - sideContainerName: terraform
+        image: {repository: hashicorp/terraform, tag: "1.9"}
+        command: /bin/sh
+        args: "-c 'sleep 8640000'"
+        TTYEnabled: true
+        privileged: false
+        resources:
+          requests: {cpu: 100m, memory: 1Gi}
+          limits: {memory: 2Gi}
+      - sideContainerName: trivy
+        image: {repository: aquasec/trivy, tag: "latest"}
+        command: sleep
+        args: "8640000"
+        TTYEnabled: true
+        privileged: false
+        resources:
+          requests: {cpu: 100m, memory: 1Gi}
           limits: {memory: 2Gi}

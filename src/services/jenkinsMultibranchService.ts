@@ -1318,6 +1318,39 @@ function renderStageGroovy(
       if ((step.type === 'TrivyFSScan' || step.type === 'TrivyImageScan') && !stepLines.some((l) => l.includes("container('trivy')")) && !stepLines.every((l) => l.trim().startsWith('//'))) {
         stepLines = ["container('trivy') {", ...stepLines.map((l) => `  ${l}`), "}"];
       }
+      if (
+        (step.type === 'TerraformInit' ||
+          step.type === 'TerraformFormat' ||
+          step.type === 'TerraformValidate' ||
+          step.type === 'TerraformPlan' ||
+          step.type === 'TerraformApply' ||
+          step.type === 'TerraformDestroy') &&
+        !stepLines.some((l) => l.includes("container('terraform')")) &&
+        !stepLines.every((l) => l.trim().startsWith('//'))
+      ) {
+        stepLines = ["container('terraform') {", ...stepLines.map((l) => `  ${l}`), "}"];
+      }
+      if (step.type === 'IaCSecurityScanning' && !stepLines.every((l) => l.trim().startsWith('//'))) {
+        const scanner = (step.config?.iacScanner || 'tfsec').toLowerCase();
+        if (scanner === 'checkov') {
+          if (!stepLines.some((l) => l.includes("container('checkov')"))) {
+            stepLines = ["container('checkov') {", ...stepLines.map((l) => `  ${l}`), "}"];
+          }
+        } else if (scanner === 'trivy-config' || scanner === 'tfsec') {
+          stepLines = stepLines.map((l) => {
+            if (scanner === 'trivy-config') {
+              return l.replace(/\btrivy-config\b/g, 'trivy config');
+            }
+            return l.replace(
+              /tfsec ([^\s'"]+)/g,
+              'if command -v tfsec >/dev/null 2>&1; then tfsec $1; else trivy config $1; fi'
+            );
+          });
+          if (!stepLines.some((l) => l.includes("container('trivy')"))) {
+            stepLines = ["container('trivy') {", ...stepLines.map((l) => `  ${l}`), "}"];
+          }
+        }
+      }
       if (step.type.startsWith('Python') && !stepLines.some((l) => l.includes("container('python')"))) {
         stepLines = [`container('python') {`, ...stepLines.map((sl) => `  ${sl}`), `}`];
       } else if (
@@ -1458,16 +1491,83 @@ export function generateExecutableJenkinsfile(
       s.type === 'MavenDeployNexus' ||
       s.type === 'GradlePublishNexus'
   );
+  const hasTerraformStep =
+    (pipeline.applicationType === 'Infrastructure' &&
+      (branchCfg?.infraProvider ||
+        pipeline.infraProvider ||
+        pipeline.multibranchConfig?.infraProvider ||
+        'Terraform') === 'Terraform') ||
+    allActiveSteps.some(
+      (s) =>
+        s.type === 'TerraformInit' ||
+        s.type === 'TerraformFormat' ||
+        s.type === 'TerraformValidate' ||
+        s.type === 'TerraformPlan' ||
+        s.type === 'TerraformApply' ||
+        s.type === 'TerraformDestroy'
+    );
+  const usesTrivyInTf = allActiveSteps.some(
+    (s) =>
+      s.type === 'TrivyFSScan' ||
+      s.type === 'TrivyImageScan' ||
+      (s.type === 'IaCSecurityScanning' &&
+        (s.config?.iacScanner === 'tfsec' || s.config?.iacScanner === 'trivy-config' || !s.config?.iacScanner))
+  );
+  const usesCheckovInTf = allActiveSteps.some(
+    (s) => s.type === 'IaCSecurityScanning' && s.config?.iacScanner === 'checkov'
+  );
   const langLower = (branchCfg?.language || '').toLowerCase();
   const toolLower = (branchCfg?.buildTool || '').toLowerCase();
-  const agentLabel =
-    hasPythonStep || (!hasJavaStep && !hasNodeStep && (langLower === 'python' || toolLower === 'pip' || toolLower === 'poetry'))
-      ? 'python-agent'
-      : hasNodeStep || (!hasJavaStep && (langLower.includes('node') || langLower === 'javascript' || langLower === 'typescript' || toolLower === 'npm' || toolLower === 'yarn'))
-      ? 'nodejs-agent'
-      : hasJavaStep || langLower === 'java' || toolLower === 'maven' || toolLower === 'gradle' || allActiveSteps.some((s) => s.type === 'DockerBuildAndTag' || s.type === 'ContainerImageBuild' || s.type === 'DockerPush')
-      ? 'java-agent'
-      : null;
+  const agentLabel = hasTerraformStep
+    ? null
+    : hasPythonStep || (!hasJavaStep && !hasNodeStep && (langLower === 'python' || toolLower === 'pip' || toolLower === 'poetry'))
+    ? 'python-agent'
+    : hasNodeStep || (!hasJavaStep && (langLower.includes('node') || langLower === 'javascript' || langLower === 'typescript' || toolLower === 'npm' || toolLower === 'yarn'))
+    ? 'nodejs-agent'
+    : hasJavaStep || langLower === 'java' || toolLower === 'maven' || toolLower === 'gradle' || allActiveSteps.some((s) => s.type === 'DockerBuildAndTag' || s.type === 'ContainerImageBuild' || s.type === 'DockerPush')
+    ? 'java-agent'
+    : null;
+  const terraformPodLines: string[] = hasTerraformStep
+    ? [
+        `  agent {`,
+        `    kubernetes {`,
+        `      yaml '''`,
+        `apiVersion: v1`,
+        `kind: Pod`,
+        `spec:`,
+        `  containers:`,
+        `    - name: terraform`,
+        `      image: hashicorp/terraform:1.9`,
+        `      command:`,
+        `        - /bin/sh`,
+        `        - -c`,
+        `        - "sleep 8640000"`,
+        `      tty: true`,
+        ...(usesTrivyInTf
+          ? [
+              `    - name: trivy`,
+              `      image: aquasec/trivy:latest`,
+              `      command:`,
+              `        - sleep`,
+              `        - "8640000"`,
+              `      tty: true`,
+            ]
+          : []),
+        ...(usesCheckovInTf
+          ? [
+              `    - name: checkov`,
+              `      image: bridgecrew/checkov:latest`,
+              `      command:`,
+              `        - sleep`,
+              `        - "8640000"`,
+              `      tty: true`,
+            ]
+          : []),
+        `'''`,
+        `    }`,
+        `  }`,
+      ]
+    : [];
   const activeEntries = resolvedSequence.filter((entry) => entry.enabled);
   const activeSteps = activeEntries.flatMap((entry) =>
     (entry.stage.steps || []).filter((s) => s.enabled !== false)
@@ -1563,7 +1663,9 @@ export function generateExecutableJenkinsfile(
     `// ============================================================================`,
     ``,
     `pipeline {`,
-    ...(agentLabel
+    ...(hasTerraformStep
+      ? terraformPodLines
+      : agentLabel
       ? [`  agent {`, `    label '${agentLabel}'`, `  }`]
       : [`  agent any`]),
     ...(usesMaven ? [``, `  tools {`, `    maven 'maven3'`, `  }`] : []),

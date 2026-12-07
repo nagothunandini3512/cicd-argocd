@@ -2290,6 +2290,293 @@ async function createApp() {
       return null;
     };
 
+    const xmlEscape = (v: string): string =>
+      String(v ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&apos;');
+
+    const jenkinsAuthHeader = (cfg: { user: string; token: string }): string =>
+      `Basic ${Buffer.from(`${cfg.user}:${cfg.token}`, 'utf8').toString('base64')}`;
+
+    const jenkinsCrumbHeaders = async (cfg: {
+      url: string;
+      user: string;
+      token: string;
+    }): Promise<Record<string, string>> => {
+      try {
+        const resp = await fetch(`${cfg.url}/crumbIssuer/api/json`, {
+          headers: { Authorization: jenkinsAuthHeader(cfg) },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (resp.ok) {
+          const data: any = await resp.json();
+          if (data?.crumbRequestField && data?.crumb) {
+            return { [data.crumbRequestField]: String(data.crumb) };
+          }
+        }
+      } catch {
+        // crumb issuer optional or disabled
+      }
+      return {};
+    };
+
+    const hasJenkinsPlugin = async (
+      cfg: { url: string; user: string; token: string },
+      shortName: string
+    ): Promise<boolean> => {
+      const resp = await fetch(
+        `${cfg.url}/pluginManager/api/json?tree=plugins[shortName,active,enabled]`,
+        {
+          headers: { Authorization: jenkinsAuthHeader(cfg), Accept: 'application/json' },
+          signal: AbortSignal.timeout(10000),
+        }
+      );
+      if (!resp.ok) {
+        const txt = await resp.text();
+        throw new HttpError(502, `Failed to query Jenkins plugins (HTTP ${resp.status}): ${txt.slice(0, 200)}`);
+      }
+      const json: any = await resp.json();
+      const plugins: Array<{ shortName?: string; active?: boolean; enabled?: boolean }> =
+        Array.isArray(json?.plugins) ? json.plugins : [];
+      return plugins.some(
+        (p) => p.shortName === shortName && p.active !== false && p.enabled !== false
+      );
+    };
+
+    const ensureJenkinsPluginInstalled = async (
+      cfg: { url: string; user: string; token: string },
+      shortName: string
+    ): Promise<{ installed: boolean; newlyInstalled: boolean }> => {
+      if (await hasJenkinsPlugin(cfg, shortName)) {
+        return { installed: true, newlyInstalled: false };
+      }
+
+      const crumbs = await jenkinsCrumbHeaders(cfg);
+      const installResp = await fetch(`${cfg.url}/pluginManager/installNecessaryPlugins`, {
+        method: 'POST',
+        headers: {
+          Authorization: jenkinsAuthHeader(cfg),
+          'Content-Type': 'text/xml; charset=utf-8',
+          ...crumbs,
+        },
+        body: `<jenkins><install plugin="${xmlEscape(shortName)}@latest" /></jenkins>`,
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!installResp.ok && installResp.status >= 400) {
+        const txt = await installResp.text();
+        throw new HttpError(
+          502,
+          `Failed to install Jenkins plugin "${shortName}" (HTTP ${installResp.status}): ${txt.slice(0, 240)}`
+        );
+      }
+
+      // Poll plugin readiness up to ~45s; trigger safeRestart if Jenkins marks restart required
+      let restartedOnce = false;
+      for (let attempt = 0; attempt < 15; attempt++) {
+        await new Promise((r) => setTimeout(r, 3000));
+        try {
+          if (await hasJenkinsPlugin(cfg, shortName)) {
+            return { installed: true, newlyInstalled: true };
+          }
+          if (!restartedOnce && attempt >= 4) {
+            const jobsResp = await fetch(`${cfg.url}/updateCenter/api/json?tree=jobs[name,type,status[success]]`, {
+              headers: { Authorization: jenkinsAuthHeader(cfg), Accept: 'application/json' },
+              signal: AbortSignal.timeout(5000),
+            });
+            if (jobsResp.ok) {
+              const uj: any = await jobsResp.json();
+              const needsRestart = Array.isArray(uj?.jobs) && uj.jobs.some((j: any) => String(j?.name || '').includes(shortName) && j?.status?.success === true);
+              if (needsRestart) {
+                restartedOnce = true;
+                const rc = await jenkinsCrumbHeaders(cfg);
+                await fetch(`${cfg.url}/safeRestart`, {
+                  method: 'POST',
+                  headers: { Authorization: jenkinsAuthHeader(cfg), ...rc },
+                  signal: AbortSignal.timeout(8000),
+                }).catch(() => {});
+              }
+            }
+          }
+        } catch {
+          // Jenkins may be restarting
+        }
+      }
+
+      throw new HttpError(
+        502,
+        `Jenkins plugin "${shortName}" installation was triggered but is not active yet. Restart Jenkins or wait for plugin installation to finish and retry.`
+      );
+    };
+
+    const ensureJenkinsAwsCredentials = async (
+      cfg: { url: string; user: string; token: string },
+      params: {
+        credentialsId: string;
+        accessKeyId: string;
+        secretAccessKey: string;
+        description?: string;
+      }
+    ): Promise<{ pluginNewlyInstalled: boolean; action: 'created' | 'updated' }> => {
+      const pluginRes = await ensureJenkinsPluginInstalled(cfg, 'aws-credentials');
+      const crumbs = await jenkinsCrumbHeaders(cfg);
+      const auth = jenkinsAuthHeader(cfg);
+      const desc = params.description || `Managed AWS credential ${params.credentialsId}`;
+      const encodedId = encodeURIComponent(params.credentialsId);
+
+      const check = await fetch(
+        `${cfg.url}/credentials/store/system/domain/_/credential/${encodedId}/api/json`,
+        { headers: { Authorization: auth }, signal: AbortSignal.timeout(10000) }
+      );
+
+      if (check.status === 200) {
+        const xmlBody = `<com.cloudbees.jenkins.plugins.awscredentials.AWSCredentialsImpl>
+  <scope>GLOBAL</scope>
+  <id>${xmlEscape(params.credentialsId)}</id>
+  <description>${xmlEscape(desc)}</description>
+  <accessKey>${xmlEscape(params.accessKeyId)}</accessKey>
+  <secretKey>${xmlEscape(params.secretAccessKey)}</secretKey>
+</com.cloudbees.jenkins.plugins.awscredentials.AWSCredentialsImpl>`;
+        const upd = await fetch(
+          `${cfg.url}/credentials/store/system/domain/_/credential/${encodedId}/config.xml`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: auth,
+              'Content-Type': 'application/xml; charset=utf-8',
+              ...crumbs,
+            },
+            body: xmlBody,
+            signal: AbortSignal.timeout(12000),
+          }
+        );
+        if (!upd.ok) {
+          const txt = await upd.text();
+          throw new HttpError(502, `Jenkins update_aws_credential failed (HTTP ${upd.status}): ${txt.slice(0, 240)}`);
+        }
+        return { pluginNewlyInstalled: pluginRes.newlyInstalled, action: 'updated' };
+      }
+
+      const payload = {
+        '': '0',
+        credentials: {
+          scope: 'GLOBAL',
+          id: params.credentialsId,
+          accessKey: params.accessKeyId,
+          secretKey: params.secretAccessKey,
+          description: desc,
+          iamRoleArn: '',
+          iamMfaSerialNumber: '',
+          '$class': 'com.cloudbees.jenkins.plugins.awscredentials.AWSCredentialsImpl',
+        },
+      };
+      const formBody = new URLSearchParams({ json: JSON.stringify(payload) });
+      const resp = await fetch(`${cfg.url}/credentials/store/system/domain/_/createCredentials`, {
+        method: 'POST',
+        headers: {
+          Authorization: auth,
+          'Content-Type': 'application/x-www-form-urlencoded',
+          ...crumbs,
+        },
+        body: formBody.toString(),
+        signal: AbortSignal.timeout(12000),
+      });
+      if (!resp.ok) {
+        const txt = await resp.text();
+        throw new HttpError(502, `Jenkins create_aws_credential failed (HTTP ${resp.status}): ${txt.slice(0, 240)}`);
+      }
+      return { pluginNewlyInstalled: pluginRes.newlyInstalled, action: 'created' };
+    };
+
+    app.post('/api/credentials/aws', requireActiveSubscription, async (req: AuthedRequest, res, next) => {
+      try {
+        const subId = req.activeSub!.id;
+        const body = req.body || {};
+        const credentialsId = String(body.credentials_id || '').trim();
+        const accessKeyId = String(body.access_key_id || '').trim();
+        const secretAccessKey = String(body.secret_access_key || '').trim();
+        const region = String(body.region || 'us-east-1').trim() || 'us-east-1';
+        const description = String(body.description || '').trim();
+        const syncToJenkins = body.sync_to_jenkins !== false;
+
+        if (!/^[A-Za-z0-9_.-]{2,64}$/.test(credentialsId)) {
+          throw new HttpError(
+            400,
+            'Jenkins AWS Credentials ID must be 2-64 characters using letters, numbers, dots, underscores, or hyphens.'
+          );
+        }
+        if (!accessKeyId || !secretAccessKey) {
+          throw new HttpError(400, 'Both AWS Access Key ID and AWS Secret Access Key are required.');
+        }
+
+        const maskedAccessKey = maskSecret(accessKeyId);
+        const secretRef = storeSecret(
+          subId,
+          'aws_iam_credentials',
+          {
+            credentials_id: credentialsId,
+            access_key_id: accessKeyId,
+            secret_access_key: secretAccessKey,
+            region,
+          },
+          {
+            credentials_id: credentialsId,
+            region,
+            masked_access_key: maskedAccessKey,
+          }
+        );
+
+        let jenkinsSynced = false;
+        let pluginInstalled = false;
+        let jenkinsAction: string | null = null;
+        let statusMessage = 'Encrypted AWS credentials saved to vault.';
+
+        const jenkinsCfg = resolveJenkinsConfig(subId);
+        if (syncToJenkins && jenkinsCfg && jenkinsCfg.url && jenkinsCfg.token) {
+          const syncRes = await ensureJenkinsAwsCredentials(jenkinsCfg, {
+            credentialsId,
+            accessKeyId,
+            secretAccessKey,
+            description: description || `AWS IAM credentials (${region})`,
+          });
+          jenkinsSynced = true;
+          pluginInstalled = true;
+          jenkinsAction = syncRes.action;
+          statusMessage = `AWS credentials '${credentialsId}' ${syncRes.action} in Jenkins (aws-credentials plugin active).`;
+        } else if (syncToJenkins) {
+          statusMessage =
+            'Encrypted AWS credentials saved to vault. Configure Jenkins URL/token to sync credentials directly to Jenkins.';
+        }
+
+        addAuditLog({
+          subscriptionId: subId,
+          userId: req.authUser!.id,
+          actor: req.authUser!.username,
+          category: 'Credentials',
+          action: `Configured AWS Jenkins credential '${credentialsId}'`,
+          target: credentialsId,
+          outcome: 'Allowed',
+          details: `region=${region}, accessKey=${maskedAccessKey}, jenkinsSynced=${jenkinsSynced}`,
+        });
+
+        res.status(201).json({
+          status: jenkinsSynced ? 'synced' : 'stored',
+          credentials_id: credentialsId,
+          credential_reference: secretRef,
+          region,
+          masked_access_key: maskedAccessKey,
+          plugin_installed: pluginInstalled,
+          jenkins_synced: jenkinsSynced,
+          jenkins_action: jenkinsAction,
+          message: statusMessage,
+        });
+      } catch (err) {
+        next(err);
+      }
+    });
+
     const resolveSonarQubeConfig = (subId: string): { url: string; token: string } | null => {
       const envUrl = (process.env.SONARQUBE_URL || '').trim().replace(/\/+$/, '');
       if (envUrl) {

@@ -26,6 +26,7 @@ export interface InfraAwsDefaults {
   awsAuthMode?: 'jenkins_aws_credentials' | 'iam_instance_role';
   awsConnectorRef?: string;
   awsCredentialsId?: string;
+  awsSecretRef?: string;
   awsRegion?: string;
   workingDirectory?: string;
   varFileMode?: 'none' | 'always' | 'if-available';
@@ -123,6 +124,7 @@ export interface BranchBuildConfig {
   awsAuthMode?: 'jenkins_aws_credentials' | 'iam_instance_role';
   awsConnectorRef?: string;
   awsCredentialsId?: string;
+  awsSecretRef?: string;
   awsRegion?: string;
   varFileMode?: 'none' | 'always' | 'if-available';
   varFile?: string;
